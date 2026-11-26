@@ -55,6 +55,9 @@ pub struct Preferences {
     /// What the MIDI controllers move (MIDI learn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Vec<MidiBinding>,
+    /// The file name of the newest crash report the user was already asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_seen: Option<String>,
 }
 
 /// What a MIDI controller can move.
@@ -134,6 +137,7 @@ impl Default for Preferences {
             latest_version: None,
             link_stereo_imports: true,
             midi: Vec::new(),
+            crash_seen: None,
         }
     }
 }
@@ -208,6 +212,7 @@ mod tests {
                 control: MidiControl::Master,
                 source: MidiSource { port: "MK-225C".into(), channel: 1, kind: MidiKind::Cc, number: 7 },
             }],
+            crash_seen: Some("crash-2026-11-26-143012.txt".into()),
         };
         save(&path, &preferences).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(load(&path), preferences);
@@ -219,6 +224,7 @@ mod tests {
         assert_eq!((load(&path).aux_output, load(&path).eff_output), (None, None), "no AUX or EFF output yet");
         assert_eq!(load(&path).compact_console, None, "the screen chooses the console");
         assert!(load(&path).check_updates, "checking for updates is on unless switched off");
+        assert_eq!(load(&path).crash_seen, None, "no crash report asked about yet");
     }
 
     #[test]

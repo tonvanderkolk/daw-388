@@ -6,8 +6,10 @@
 #[cfg(target_os = "macos")]
 mod app_delegate;
 mod audio;
+mod crash;
 #[cfg(target_os = "macos")]
 mod install;
+mod logging;
 mod midi;
 
 use audio::{Output, SilentClock};
@@ -153,6 +155,14 @@ impl Platform for Desktop {
         })
     }
 
+    fn pending_crash(&mut self) -> Option<daw388_ui::CrashReport> {
+        crash::newest(&logging::logs_dir()?, dirs::home_dir().as_deref())
+    }
+
+    fn logs_dir(&self) -> Option<PathBuf> {
+        logging::logs_dir()
+    }
+
     fn relaunch_on_exit(&mut self, app: Option<PathBuf>) {
         if let Ok(mut slot) = self.relaunch.lock() {
             *slot = app;
@@ -241,7 +251,16 @@ impl eframe::App for DesktopApp {
 }
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,symphonia=warn")).init();
+    // The log goes to a file as well, and a panic leaves a report for the next start.
+    let home = dirs::home_dir();
+    let logs = logging::init(logging::logs_dir(), home.clone());
+    let system = crash::system_description();
+    log::info!("DAW 388 {} on {system}", env!("CARGO_PKG_VERSION"));
+    crash::install(logging::logs_dir(), system, home);
+    if logs.is_none() {
+        log::warn!("no log file: another DAW 388 may be running, or the settings folder is not writable");
+    }
+    test_panic();
     let options = eframe::NativeOptions {
         // winit's default macOS menu quits with Cmd+Q through `terminate:`, which ends the app
         // without a close request and so skips the "save changes?" question. Without that menu,
@@ -289,4 +308,22 @@ fn main() -> eframe::Result {
         install::launch(&app);
     }
     result
+}
+
+/// Development builds only: `DAW388_TEST_PANIC=main` or `=thread` panics on purpose, to try the
+/// crash report.
+fn test_panic() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    match std::env::var("DAW388_TEST_PANIC").as_deref() {
+        Ok("main") => panic!("test panic in the main thread (DAW388_TEST_PANIC)"),
+        Ok("thread") => {
+            let _ = std::thread::Builder::new()
+                .name("daw388-test".into())
+                .spawn(|| panic!("test panic in a thread (DAW388_TEST_PANIC)"))
+                .map(std::thread::JoinHandle::join);
+        }
+        _ => {}
+    }
 }

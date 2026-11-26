@@ -945,6 +945,7 @@ name = "daw388"
 version = "0.39.0"
 dependencies = [
  "block2 0.6.2",
+ "chrono",
  "cpal",
  "daw388-engine",
  "daw388-project",
@@ -959,6 +960,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rfd",
  "rtrb",
+ "tempfile",
  "trash",
  "ureq",
  "winit",

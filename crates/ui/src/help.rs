@@ -74,6 +74,9 @@ impl DawApp {
                     None => self.status = "The manual comes with the downloaded app: DAW 388 Manual.pdf".to_string(),
                 }
             }
+            if ui.button("Show Log Folder").on_hover_text("The log and crash reports, to send along with a question").clicked() {
+                self.show_log_folder();
+            }
             ui.separator();
             self.update_menu_items(ui);
             ui.separator();

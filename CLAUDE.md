@@ -47,6 +47,6 @@ main
 19-11-2026 17:18
 
 ## Bekende issues / openstaande punten
-- Nog niet getest op een andere Mac. Windows is in gebruik met een Volt 2 (opnames voor een koor), de opnames zijn nog niet beluisterd
+- Nog niet getest op een andere Mac. Windows werkt in de praktijk: opnames voor een koor met een Volt 2 via WASAPI, zonder tikjes en met sporen die goed synchroon lopen
 - Windows: geen ASIO, geen eigen ARM-build
 - Windows: afmelden of afsluiten van Windows slaat de opslaan-vraag over, en gesleepte bestanden gaan naar het laatst aangeklikte spoor (staat op de roadmap)

@@ -21,6 +21,8 @@ eframe.workspace = true
 rfd.workspace = true
 log.workspace = true
 env_logger.workspace = true
+# Times in the log file and the crash reports.
+chrono.workspace = true
 dirs = "7"
 # Unused recordings go to the Trash or Recycle Bin, never straight away.
 trash = "5"
@@ -28,6 +30,9 @@ trash = "5"
 ureq = "3"
 # MIDI controllers: CoreMIDI on macOS, WinMM on Windows.
 midir = "0.11"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 # Puts the icon into the Windows exe (build.rs); does nothing when building for macOS.
 [build-dependencies]

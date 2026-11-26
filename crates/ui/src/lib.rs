@@ -4,6 +4,7 @@
 mod bounce;
 mod console;
 mod content;
+mod crash;
 mod deck;
 mod drawer;
 mod edit;
@@ -43,6 +44,7 @@ use sources::Sources;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
+pub use crash::CrashReport;
 pub use daw388_project::AUDIO_EXTENSIONS;
 pub use midi::MidiMessage;
 
@@ -196,6 +198,14 @@ pub trait Platform {
     }
     /// Start this app (the new version) once this one has quit; `None` forgets it again.
     fn relaunch_on_exit(&mut self, _app: Option<PathBuf>) {}
+    /// The newest crash report in the logs folder, asked about before or not.
+    fn pending_crash(&mut self) -> Option<CrashReport> {
+        None
+    }
+    /// The folder with the log and the crash reports.
+    fn logs_dir(&self) -> Option<PathBuf> {
+        None
+    }
     /// Move files to the Trash (Recycle Bin on Windows), so they can still be brought back.
     fn trash(&mut self, paths: &[PathBuf]) -> Result<(), String>;
     /// Run slow work (decoding and resampling audio) away from the UI thread.
@@ -421,6 +431,8 @@ pub struct DawApp {
     /// The version being installed, and once it is in place the question to restart.
     installing: Option<String>,
     installed: Option<(String, PathBuf)>,
+    /// A crash report to offer, from the last time the app ran.
+    crash_offer: Option<CrashReport>,
     /// Quitting to start the new version: a cancelled quit forgets the restart.
     restarting: bool,
     /// Where the blanking plate in the EFFECT RTN column starts (Simple), for the mixer view to draw.
@@ -820,6 +832,7 @@ impl DawApp {
             install_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             installing: None,
             installed: None,
+            crash_offer: None,
             restarting: false,
             return_plate: None,
             status: String::new(),
@@ -892,6 +905,7 @@ impl DawApp {
         }
         app.open_output();
         app.startup_update_check();
+        app.startup_crash_check();
         app
     }
 
@@ -3478,6 +3492,7 @@ impl DawApp {
         self.unsaved_dialog(&ctx);
         self.confirm_simple_dialog(&ctx);
         self.installed_dialog(&ctx);
+        self.crash_dialog(&ctx);
         // egui moves the focus to the next widget on Tab; after a switch nothing should keep it,
         // or the space bar and the other keys would stop working.
         if switched {
@@ -3677,6 +3692,10 @@ mod tests {
         /// MIDI for the app to take, and what it sent back.
         midi_in: MidiIn,
         midi_out: MidiOut,
+        /// The crash report the platform finds, and what the app opened or showed.
+        crash: Option<CrashReport>,
+        opened_urls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        revealed: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>>,
     }
 
     impl FakePlatform {
@@ -3690,6 +3709,9 @@ mod tests {
                 release: std::rc::Rc::default(),
                 midi_in: std::rc::Rc::default(),
                 midi_out: std::rc::Rc::default(),
+                crash: None,
+                opened_urls: std::rc::Rc::default(),
+                revealed: std::rc::Rc::default(),
             }
         }
     }
@@ -3757,11 +3779,21 @@ mod tests {
         fn pick_folder(&mut self, _: &str) -> Option<PathBuf> {
             None
         }
-        fn reveal(&mut self, _: &Path) {}
+        fn reveal(&mut self, path: &Path) {
+            self.revealed.borrow_mut().push(path.to_path_buf());
+        }
+        fn pending_crash(&mut self) -> Option<CrashReport> {
+            self.crash.clone()
+        }
+        fn logs_dir(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/logs"))
+        }
         fn manual(&self) -> Option<PathBuf> {
             None
         }
-        fn open_url(&mut self, _: &str) {}
+        fn open_url(&mut self, url: &str) {
+            self.opened_urls.borrow_mut().push(url.to_string());
+        }
         fn fetcher(&self) -> Option<Fetch> {
             let answer = self.release.borrow().clone()?;
             Some(Box::new(move |_| answer))
@@ -5598,5 +5630,66 @@ mod tests {
         assert_eq!(app.tracks[1].regions.last().map(|r| r.start), Some(2.0), "a mono file on both");
         app.undo();
         assert!(app.tracks[1].regions.iter().all(|r| r.start < 2.0), "one undo step");
+    }
+
+    fn crash_report() -> CrashReport {
+        CrashReport {
+            path: PathBuf::from("/logs/crash-2026-11-26-143012.txt"),
+            name: "crash-2026-11-26-143012.txt".into(),
+            head: vec!["DAW 388 crash report".into(), "Version: 0.40.0".into()],
+            shown: "~/logs/crash-2026-11-26-143012.txt".into(),
+        }
+    }
+
+    #[test]
+    fn a_new_crash_report_is_offered_once() {
+        let ctx = egui::Context::default();
+        let mut platform = FakePlatform::new(None);
+        platform.crash = Some(crash_report());
+        let urls = std::rc::Rc::clone(&platform.opened_urls);
+        let revealed = std::rc::Rc::clone(&platform.revealed);
+        let mut app = DawApp::new(&ctx, Box::new(platform));
+        assert_eq!(app.crash_offer.as_ref().map(|r| r.name.as_str()), Some("crash-2026-11-26-143012.txt"));
+        app.answer_crash(crash::CrashAnswer::Mail);
+        assert!(app.crash_offer.is_none());
+        assert_eq!(app.preferences.crash_seen.as_deref(), Some("crash-2026-11-26-143012.txt"));
+        assert!(urls.borrow()[0].starts_with("mailto:app-support@webdesignplus.nl?subject=DAW%20388%200.40.0"));
+        assert_eq!(revealed.borrow().as_slice(), [PathBuf::from("/logs")], "the folder, to attach the report");
+        // The next start: the same report is not offered again.
+        let mut platform = FakePlatform::new(None);
+        platform.crash = Some(crash_report());
+        let mut again = DawApp::new(&ctx, Box::new(platform));
+        again.preferences.crash_seen = app.preferences.crash_seen.clone();
+        again.crash_offer = None;
+        again.startup_crash_check();
+        assert!(again.crash_offer.is_none());
+    }
+
+    #[test]
+    fn show_report_opens_the_report_and_not_now_only_remembers() {
+        let ctx = egui::Context::default();
+        let mut platform = FakePlatform::new(None);
+        platform.crash = Some(crash_report());
+        let urls = std::rc::Rc::clone(&platform.opened_urls);
+        let revealed = std::rc::Rc::clone(&platform.revealed);
+        let mut app = DawApp::new(&ctx, Box::new(platform));
+        app.answer_crash(crash::CrashAnswer::Show);
+        assert_eq!(revealed.borrow().as_slice(), [PathBuf::from("/logs/crash-2026-11-26-143012.txt")]);
+        app.crash_offer = Some(crash_report());
+        app.answer_crash(crash::CrashAnswer::Later);
+        assert_eq!(revealed.borrow().len(), 1);
+        assert!(urls.borrow().is_empty(), "nothing is sent without asking");
+        assert_eq!(app.preferences.crash_seen.as_deref(), Some("crash-2026-11-26-143012.txt"));
+    }
+
+    #[test]
+    fn no_crash_report_no_question_and_the_log_folder_is_shown() {
+        let ctx = egui::Context::default();
+        let platform = FakePlatform::new(None);
+        let revealed = std::rc::Rc::clone(&platform.revealed);
+        let mut app = DawApp::new(&ctx, Box::new(platform));
+        assert!(app.crash_offer.is_none());
+        app.show_log_folder();
+        assert_eq!(revealed.borrow().as_slice(), [PathBuf::from("/logs")]);
     }
 }
