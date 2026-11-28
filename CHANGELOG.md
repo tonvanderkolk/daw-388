@@ -2,7 +2,7 @@
 
 Alle noemenswaardige wijzigingen in DAW 388. Versienummers volgen [Semantic Versioning](https://semver.org/lang/nl/).
 
-## [Unreleased]
+## [0.40.0] - 2026-11-28
 
 ### Toegevoegd
 - Een logbestand en crashrapporten: de app schrijft zijn log naar `daw388.log` in de map `logs` naast de instellingen (het vorige als `daw388.old.log`, hooguit 1 MB, herhaalde regels samengevat). Bij een fout in het programma bewaart hij een rapport met de versie, het systeem, de fout, een backtrace en de laatste 200 logregels; de thuismap staat overal als `~`. Bij de volgende start vraagt de app één keer of je het wilt sturen: Send by E-mail opent een bericht aan app-support@webdesignplus.nl in je eigen mailprogramma en toont de map om het rapport bij te voegen. Er gaat nooit iets vanzelf weg.
