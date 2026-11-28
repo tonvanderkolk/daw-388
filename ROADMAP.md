@@ -45,10 +45,10 @@
 - [x] Tooltips uit te zetten in Settings; Bounce Setup en Export op de hoogte van hun inhoud (0.38.1)
 - [x] MP3-export voor de stereo bounce en SAVE (LAME, 320 kbps) (0.39.0)
 - [x] Automatisch installeren van een nieuwe versie op de Mac, met controle van handtekening en notarisatie (0.39.0)
-- [ ] Automatisch installeren op Windows: vraagt een eigen handtekening op de releases (de app is daar niet ondertekend) en eerst meer gebruik van de Windows-versie
+- [x] MIDI learn voor de rest van de console: TRIM, EQ, AUX, EFF, MONITOR, de effecten, de masters en alle toetsen, met eindeloze knoppen (0.40.0)
+- [ ] Automatisch installeren op Windows: zonder eigen handtekening (Windows wordt niet ondertekend, zie Fase 10) alleen met een SHA-256 bij de release als controle; eerst afwegen of dat veilig genoeg is
 - [ ] Grotere labels op de console zelf: lastig op het vaste raster, eventueel als keuze in View
 - [ ] Mackie Control (X-Touch One, BCF2000 in MCU-stand), zonder leren
-- [ ] MIDI learn voor AUX, EFF, EQ, TRIM, de effecten en de MONITOR-sectie
 - [ ] Knippen en plakken op de mastertape: de beste stukken van mixen aan elkaar, stiltes tussen nummers
 
 ## Fase 5: Bewerken
@@ -77,8 +77,8 @@
 - [x] Kanaalstrips en masters in vintage vorm (0.21.0)
 - [x] Kopregel, vensters voor tape-instellingen, export en settings, LED-displays (0.22.0)
 
-## Fase 9: Browserversie (WASM)
-- [ ] WebAudio-koppeling, lite-versie met cross-origin isolation
+## Fase 9: Browserversie (WASM), geschrapt
+- [-] Geschrapt (26-11-2026): DAW 388 blijft een app voor macOS en Windows
 
 ## Fase 10: Delen
 - [x] macOS-app-bundel met icoon, en het projectpakket `.daw388` aangemeld in de Info.plist (`LSTypeIsPackage`), zodat de Finder een project als één document toont (0.25.0)
@@ -89,9 +89,9 @@
 - [x] Donatielink naar Buy Me a Coffee in de app, de README en op GitHub (0.30.0)
 - [x] Signing en notarization (macOS): ondertekenen met een Developer ID-certificaat (hardened runtime) en notariseren met `notarytool` en `stapler` in GitHub Actions, met de certificaten als secrets (`packaging/macos/SIGNING.md`); de installatie-uitleg is ingekort
 - [ ] Testen op een andere Mac en breder op Windows: Windows werkt in de praktijk (opnames voor een koor met een Volt 2 via WASAPI: geen tikjes, de sporen lopen synchroon). Nog te doen: een tweede Mac (ook Intel) en een paar testers
-- [ ] Windows ondertekenen: Microsoft Trusted Signing (Azure, ongeveer 10 dollar per maand) in dezelfde workflow, zodat SmartScreen niet meer waarschuwt
+- [-] Windows ondertekenen: besloten van niet (Microsoft Trusted Signing kost ongeveer 10 dollar per maand); de SmartScreen-waarschuwing blijft en de installatie-uitleg vangt die op
 - [x] Logbestand bij een crash: het log in `logs/daw388.log` naast de instellingen (met `daw388.old.log`), een crashrapport bij een panic en bij de volgende start de vraag om het per e-mail te sturen; Help, Show Log Folder (spec in `docs/superpowers/specs/2026-11-26-crashlog-design.md`)
-- [ ] Updates in de app installeren: bij een nieuwe release een knop Install and Restart in plaats van alleen een link. De app downloadt de DMG of ZIP van GitHub met een voortgangsbalk, controleert een SHA-256 bij de release en op macOS de handtekening en notarisatie met de eigen Team ID, vraagt om op te slaan en laat een klein hulpproces de app vervangen en opnieuw starten. Altijd met een klik, nooit automatisch midden in een sessie. Zelf bouwen in Rust (niet Sparkle) zodat Mac en Windows hetzelfde werken; zonder schrijfrechten op de app terug naar de huidige melding. Werkt pas vanaf de versie die het heeft
+- [x] Updates in de app installeren op de Mac (0.39.0): Help, Install DAW 388 ... downloadt, controleert handtekening, Team ID en notarisatie en zet de nieuwe versie op zijn plaats; Windows staat apart in Fase 4
 - [ ] Mac App Store: mogelijk, maar vraagt de sandbox (security-scoped bookmarks voor projecten, recente bestanden en slepen), een versie zonder updatecontrole en waarschijnlijk zonder donatielink; eerst afwegen
 - [ ] Windows: ASIO-ondersteuning voor lage vertraging met audio-interfaces (cpal-feature `asio`, vraagt de ASIO SDK bij het bouwen)
 - [ ] Windows op ARM: een eigen `aarch64-pc-windows-msvc`-build (nu via x64-emulatie, niet getest)
@@ -105,8 +105,8 @@
 - [x] Trillend beeld bij sommige venstergroottes opgelost: de zoom houdt zijn stap vast binnen 1% (0.32.1)
 - [x] Authentiekere faders en knoppen: streepjes, het gearceerde vak bij 0 dB, geribbelde kapjes en een schaal rond elke knop; de teller uitgelijnd met het tapevenster (0.33.0)
 - [ ] Windows: de opslaan-vraag bij afmelden of afsluiten van Windows. winit beantwoordt `WM_QUERYENDSESSION` niet, dus de app stopt dan zonder vraag (autosave beperkt het verlies tot 30 seconden). Aanpak: het venster subclassen, bij niet-opgeslagen wijzigingen `FALSE` teruggeven met `ShutdownBlockReasonCreate` en de vraag tonen. Alleen als het nodig blijkt; vraagt een test op een Windows-pc
+- [ ] Afstandsbediening op een telefoon of tablet: de app draait (alleen als je het aanzet) een kleine webserver op het lokale netwerk en toont een QR-code met het adres en een geheime sleutel. De pagina in Safari of Chrome heeft het transport (REW, F FWD, STOP, PLAY, REC), de teller, REC FUNCTION per spoor en eventueel undo van de laatste take; geen faders, pan of mixer. Let op: de firewall van macOS en Windows vraagt om toestemming. Eerst de details uitwerken
 
 ## Overwegingen voor later
 - [ ] Demoproject in de download (DMG en ZIP): een kort nummer op acht sporen om meteen te horen wat tape, EQ en effecten doen, ook bruikbaar voor video's en berichten. Rechtenvrij of eigen materiaal
-- [ ] Afstandsbediening op een telefoon of tablet: de app draait (alleen als je het aanzet) een kleine webserver op het lokale netwerk en toont een QR-code met het adres en een geheime sleutel. De pagina in Safari of Chrome heeft het transport (REW, F FWD, STOP, PLAY, REC), de teller, REC FUNCTION per spoor en eventueel undo van de laatste take; geen faders, pan of mixer. Let op: de firewall van macOS en Windows vraagt om toestemming. Eerst de details uitwerken
 - [ ] 16 sporen als keuze per project (8 blijft de standaard, zodat de 388 de 388 blijft). Engine en tape-model rekenen met `TRACKS` en schalen grotendeels mee; het werk zit in de console (te breed voor 16 strips: een bankschakelaar 1-8 en 9-16, ook voor de meterbrug en de MONITOR-sectie), de 388-routering (8 bussen: bus N naar spoor N en N+8, zoals een 8-bus console aan een 16-sporen recorder), de dbx-groepen (vier in plaats van twee), crosstalk, "Load 8 audio files", de TRACKS-weergave, de compacte console, het projectformaat (oude projecten openen als 8 sporen), tests en de handleiding. Ruwweg zoveel werk als de compacte console en de regio's samen

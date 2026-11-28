@@ -20,12 +20,23 @@ pub struct MidiHub {
     last_scan: Option<Instant>,
     /// Ports that failed, so the log says so once.
     failed: HashSet<String>,
+    /// Outputs connected since the UI last asked, so it sends their feedback again.
+    connected: Vec<String>,
 }
 
 impl MidiHub {
     pub fn new(ctx: eframe::egui::Context) -> Self {
         let (tx, rx) = channel();
-        Self { inputs: HashMap::new(), outputs: HashMap::new(), tx, rx, ctx, last_scan: None, failed: HashSet::new() }
+        Self {
+            inputs: HashMap::new(),
+            outputs: HashMap::new(),
+            tx,
+            rx,
+            ctx,
+            last_scan: None,
+            failed: HashSet::new(),
+            connected: Vec::new(),
+        }
     }
 
     /// Connect new ports and let go of ports that went away.
@@ -83,7 +94,10 @@ impl MidiHub {
         let Some(port) = output.ports().into_iter().find(|p| output.port_name(p).ok().as_deref() == Some(name)) else { return };
         match output.connect(&port, "DAW 388 out") {
             Ok(connection) => {
+                self.failed.remove(&format!("out:{name}"));
                 self.outputs.insert(name.to_string(), connection);
+                self.connected.push(name.to_string());
+                self.ctx.request_repaint();
             }
             Err(e) => {
                 let key = format!("out:{name}");
@@ -97,6 +111,11 @@ impl MidiHub {
     pub fn poll(&mut self) -> Vec<MidiMessage> {
         self.rescan();
         self.rx.try_iter().collect()
+    }
+
+    /// The outputs connected since the last call.
+    pub fn take_connected(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.connected)
     }
 
     pub fn inputs(&self) -> Vec<String> {

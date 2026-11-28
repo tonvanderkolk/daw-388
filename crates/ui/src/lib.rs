@@ -13,6 +13,7 @@ mod help;
 mod history;
 mod link;
 mod midi;
+mod midi_targets;
 mod recording;
 mod skin;
 mod sources;
@@ -230,6 +231,11 @@ pub trait Platform {
     }
     /// Send bytes to the MIDI output with this name, if there is one.
     fn midi_send(&mut self, _port: &str, _bytes: &[u8]) {}
+    /// The names of MIDI outputs that got connected (or connected again) since the last call.
+    /// Whatever was sent to them before did not arrive, so feedback is sent again.
+    fn midi_outputs_connected(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A source decoded (or resampled) in the background.
@@ -553,6 +559,14 @@ fn trim_range(source: ChannelSource) -> std::ops::RangeInclusive<f32> {
 /// The sweep ranges of LOW, MID and HIGH, as on the 388.
 const EQ_RANGES: [std::ops::RangeInclusive<f32>; 3] = [50.0..=1000.0, 500.0..=5000.0, 2500.0..=15000.0];
 const EQ_NAMES: [&str; 3] = ["LOW", "MID", "HIGH"];
+/// The gain of an EQ band: plus or minus this many dB.
+const EQ_GAIN_DB: f32 = 15.0;
+/// The knobs of the plate and the echo.
+const PLATE_DECAY_S: std::ops::RangeInclusive<f32> = 0.5..=6.0;
+const PLATE_PREDELAY_MS: std::ops::RangeInclusive<f32> = 0.0..=100.0;
+const ECHO_TIME_MS: std::ops::RangeInclusive<f32> = 40.0..=800.0;
+const ECHO_FEEDBACK: std::ops::RangeInclusive<f32> = 0.0..=0.9;
+const TONE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 /// The height the field under the transport needs to hold the mixdown deck.
 const DECK_PANEL_MIN: f32 = 200.0;
 
@@ -897,7 +911,7 @@ impl DawApp {
             metronome: MetronomeSettings::default(),
             taps: Vec::new(),
         };
-        app.midi = midi::Midi::new(app.preferences.midi.clone());
+        app.midi = midi::Midi::new(app.preferences.midi_bindings());
         for (index, track) in app.tracks.iter_mut().enumerate() {
             track.trk_meter_db = MIN_DB;
             track.input = default_input(index);
@@ -2136,9 +2150,7 @@ impl DawApp {
         });
         let [space, home, c, comma, period, r, k] = keys;
         if k {
-            let mut metronome = self.metronome;
-            metronome.click = !metronome.click;
-            self.set_metronome(metronome);
+            self.toggle_key(midi::Control::Click);
         }
         if r {
             self.record();
@@ -2239,10 +2251,14 @@ impl DawApp {
             ui.spacing_mut().item_spacing.x = 6.0;
             let big =
                 |label, symbol, lit| KeyCap::new(label, keys::LARGE).colour(KeyColour::Grey).symbol(symbol).lamp(lit, palette::LED_GREEN);
-            if big("REW", Symbol::Rewind, motion == Motion::Rewinding).show(ui).on_hover_text("Rewind (,)").clicked() {
+            let rew = big("REW", Symbol::Rewind, motion == Motion::Rewinding).show(ui).on_hover_text("Rewind (,)");
+            self.midi_target(&rew, midi::Control::Rew);
+            if rew.clicked() {
                 self.rewind();
             }
-            if big("F FWD", Symbol::Forward, motion == Motion::Forwarding).show(ui).on_hover_text("Fast forward (.)").clicked() {
+            let ffwd = big("F FWD", Symbol::Forward, motion == Motion::Forwarding).show(ui).on_hover_text("Fast forward (.)");
+            self.midi_target(&ffwd, midi::Control::FFwd);
+            if ffwd.clicked() {
                 self.fast_forward();
             }
             let stop = KeyCap::new("STOP", keys::LARGE).colour(KeyColour::Grey).symbol(Symbol::Stop);
@@ -2296,30 +2312,31 @@ impl DawApp {
                 RepeatMode::Tape => "Repeat from the zero point to the CUE point; the tape rewinds each time (C)",
                 RepeatMode::Cycle => "Repeat from the zero point to the CUE point; jumps straight back (C)",
             };
-            if place(ui, col(0), top, key_box, |ui| KeyCap::new("RESET", keys::SMALL).show(ui))
-                .on_hover_text("Set the counter to 00:00: the zero point is here")
-                .clicked()
-            {
+            let reset = place(ui, col(0), top, key_box, |ui| KeyCap::new("RESET", keys::SMALL).show(ui))
+                .on_hover_text("Set the counter to 00:00: the zero point is here");
+            self.midi_target(&reset, midi::Control::Reset);
+            if reset.clicked() {
                 self.reset_zero();
             }
-            if place(ui, col(1), top, key_box, |ui| KeyCap::new("CUE", keys::SMALL).show(ui))
-                .on_hover_text("Remember this spot as the CUE point")
-                .clicked()
-            {
+            let cue = place(ui, col(1), top, key_box, |ui| KeyCap::new("CUE", keys::SMALL).show(ui))
+                .on_hover_text("Remember this spot as the CUE point");
+            self.midi_target(&cue, midi::Control::Cue);
+            if cue.clicked() {
                 self.mark_cue();
             }
-            if place(ui, col(2), top, key_box, |ui| KeyCap::new("STC", keys::SMALL).show(ui))
-                .on_hover_text("To the CUE point (Search To Cue)")
-                .clicked()
-            {
+            let stc = place(ui, col(2), top, key_box, |ui| KeyCap::new("STC", keys::SMALL).show(ui))
+                .on_hover_text("To the CUE point (Search To Cue)");
+            self.midi_target(&stc, midi::Control::Stc);
+            if stc.clicked() {
                 self.search_to_cue();
             }
             let repeat = self.repeat;
-            if place(ui, col(3), top, key_box, |ui| KeyCap::new("REPEAT", keys::SMALL).lamp(repeat, palette::LED_GREEN).show(ui))
-                .on_hover_text(repeat_tip)
-                .clicked()
-            {
-                self.set_repeat(!repeat);
+            let repeat_key =
+                place(ui, col(3), top, key_box, |ui| KeyCap::new("REPEAT", keys::SMALL).lamp(repeat, palette::LED_GREEN).show(ui))
+                    .on_hover_text(repeat_tip);
+            self.midi_target(&repeat_key, midi::Control::Repeat);
+            if repeat_key.clicked() {
+                self.toggle_key(midi::Control::Repeat);
             }
             let rtz = place(ui, col(4), top, key_box, |ui| KeyCap::new("RTZ", keys::SMALL).show(ui))
                 .on_hover_text("Back to the zero point (Home)");
@@ -2331,31 +2348,37 @@ impl DawApp {
             // Row 2: recording and the click.
             let row = top + 38.0;
             let insert = self.insert;
-            if place(ui, col(0), row, key_box, |ui| KeyCap::new("INSERT", keys::SMALL).lamp(insert, palette::LED_GREEN).show(ui))
-                .on_hover_text("Armed tracks play the tape until the punch-in, then switch to the input")
-                .clicked()
-            {
-                self.set_insert(!insert);
+            let insert_key =
+                place(ui, col(0), row, key_box, |ui| KeyCap::new("INSERT", keys::SMALL).lamp(insert, palette::LED_GREEN).show(ui))
+                    .on_hover_text("Armed tracks play the tape until the punch-in, then switch to the input");
+            self.midi_target(&insert_key, midi::Control::Insert);
+            if insert_key.clicked() {
+                self.toggle_key(midi::Control::Insert);
             }
             let punch = self.auto_punch;
-            if place(ui, col(1), row, key_box, |ui| KeyCap::new("PUNCH", keys::SMALL).lamp(punch, palette::LED_GREEN).show(ui))
-                .on_hover_text("AUTO PUNCH: after REC, record only from the zero point to the CUE point (with REPEAT, again and again)")
-                .clicked()
-            {
-                self.set_auto_punch(!punch);
+            let punch_key =
+                place(ui, col(1), row, key_box, |ui| KeyCap::new("PUNCH", keys::SMALL).lamp(punch, palette::LED_GREEN).show(ui))
+                    .on_hover_text(
+                        "AUTO PUNCH: after REC, record only from the zero point to the CUE point (with REPEAT, again and again)",
+                    );
+            self.midi_target(&punch_key, midi::Control::Punch);
+            if punch_key.clicked() {
+                self.toggle_key(midi::Control::Punch);
             }
             let mut metronome = self.metronome;
             // Flashes on the beat while the tape runs or counts in; steady while stopped.
             let lit = if matches!(motion, Motion::Playing | Motion::CountingIn) { on_beat } else { metronome.click };
-            if place(ui, col(2), row, key_box, |ui| KeyCap::new("CLICK", keys::SMALL).lamp(lit, palette::LED_ORANGE).show(ui))
-                .on_hover_text("Metronome on or off (K); the LED ticks along")
-                .clicked()
-            {
-                metronome.click = !metronome.click;
+            let click_key = place(ui, col(2), row, key_box, |ui| KeyCap::new("CLICK", keys::SMALL).lamp(lit, palette::LED_ORANGE).show(ui))
+                .on_hover_text("Metronome on or off (K); the LED ticks along");
+            self.midi_target(&click_key, midi::Control::Click);
+            if click_key.clicked() {
+                self.toggle_key(midi::Control::Click);
+                metronome.click = self.metronome.click;
             }
-            if place(ui, col(3), row, key_box, |ui| KeyCap::new("TAP", keys::SMALL).show(ui))
-                .on_hover_text("Tap a few times in tempo")
-                .clicked()
+            let tap_key =
+                place(ui, col(3), row, key_box, |ui| KeyCap::new("TAP", keys::SMALL).show(ui)).on_hover_text("Tap a few times in tempo");
+            self.midi_target(&tap_key, midi::Control::Tap);
+            if tap_key.clicked()
                 && let Some(bpm) = self.tap()
             {
                 metronome.bpm = bpm;
@@ -2369,7 +2392,7 @@ impl DawApp {
             let row = top + 136.0;
             tag(ui, egui::pos2(col(0), row + 5.0), egui::Align2::CENTER_CENTER, "PITCH");
             // The speed is fixed while recording: the knob and VARI/FIX wait for the take to end.
-            let recording = self.engine.as_ref().is_some_and(|e| e.rec_mode() != RecMode::Off);
+            let recording = self.engine_recording();
             let vari = self.vari;
             let knob = place(ui, col(0), row + 13.0, vec2(30.0, 30.0), |ui| {
                 knob(ui, &mut self.pitch_percent, -PITCH_PERCENT..=PITCH_PERCENT, 0.0, palette::CREAM, 30.0, vari && !recording)
@@ -2383,15 +2406,14 @@ impl DawApp {
                 [(true, "VARI", "The PITCH knob works"), (false, "FIX", "Normal speed, the PITCH knob is fixed")].into_iter().enumerate()
             {
                 let on = vari == is_vari;
-                if place(ui, col(1 + i), row, key_box, |ui| {
+                let key = place(ui, col(1 + i), row, key_box, |ui| {
                     ui.add_enabled_ui(!recording, |ui| KeyCap::new(label, keys::SMALL).lamp(on, palette::LED_GREEN).show(ui)).inner
                 })
-                .on_hover_text(tip)
-                .clicked()
-                    && !on
-                {
-                    self.vari = is_vari;
-                    self.send_pitch();
+                .on_hover_text(tip);
+                // VARI and FIX are one target: MIDI on is VARI, off is FIX.
+                self.midi_target(&key, midi::Control::Vari);
+                if key.clicked() && !on {
+                    self.toggle_key(midi::Control::Vari);
                 }
             }
             let machine = self.tape.mode == TapeMode::Machine;
@@ -3136,7 +3158,7 @@ fn eq_knob(ui: &mut Ui, band: &mut BandEntry, range: &std::ops::RangeInclusive<f
         let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
         let delta = -response.drag_delta().y / 150.0 * fine;
         match part {
-            EqPart::Gain => band.gain_db = (band.gain_db + delta * 30.0).clamp(-15.0, 15.0),
+            EqPart::Gain => band.gain_db = (band.gain_db + delta * 2.0 * EQ_GAIN_DB).clamp(-EQ_GAIN_DB, EQ_GAIN_DB),
             EqPart::Freq => band.freq_hz = fraction_freq(freq_fraction(band.freq_hz, range) + delta, range),
         }
         response.mark_changed();
@@ -3165,7 +3187,7 @@ fn eq_knob(ui: &mut Ui, band: &mut BandEntry, range: &std::ops::RangeInclusive<f
     // The gain knob: orange, with a dark pointer.
     painter.circle_filled(centre, inner + 1.0, Color32::from_rgb(0x1b, 0x1b, 0x1c));
     painter.circle_filled(centre, inner, palette::ORANGE);
-    let g = pointer((band.gain_db + 15.0) / 30.0);
+    let g = pointer((band.gain_db + EQ_GAIN_DB) / (2.0 * EQ_GAIN_DB));
     painter.line_segment([centre + g * (inner * 0.25), centre + g * (inner * 0.9)], Stroke::new(2.0, Color32::from_rgb(0x2a, 0x26, 0x22)));
     if let Some(part) = active {
         painter.circle_stroke(centre, if part == EqPart::Gain { inner } else { outer }, Stroke::new(1.5, palette::CREAM));
@@ -3425,7 +3447,11 @@ impl DawApp {
         self.poll_export();
         self.follow_mix();
         self.poll_midi();
-        if self.midi.learning.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.midi.waiting() {
+            // The wait must end even when no more MIDI comes.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if self.midi.learning_control().is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.cancel_midi_learn();
         }
         self.poll_update();
@@ -3692,6 +3718,8 @@ mod tests {
         /// MIDI for the app to take, and what it sent back.
         midi_in: MidiIn,
         midi_out: MidiOut,
+        /// Outputs that got connected, for the next frame to ask for.
+        midi_connected: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         /// The crash report the platform finds, and what the app opened or showed.
         crash: Option<CrashReport>,
         opened_urls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -3709,6 +3737,7 @@ mod tests {
                 release: std::rc::Rc::default(),
                 midi_in: std::rc::Rc::default(),
                 midi_out: std::rc::Rc::default(),
+                midi_connected: std::rc::Rc::default(),
                 crash: None,
                 opened_urls: std::rc::Rc::default(),
                 revealed: std::rc::Rc::default(),
@@ -3807,6 +3836,9 @@ mod tests {
         fn midi_send(&mut self, port: &str, bytes: &[u8]) {
             self.midi_out.borrow_mut().push((port.to_string(), bytes.to_vec()));
         }
+        fn midi_outputs_connected(&mut self) -> Vec<String> {
+            std::mem::take(&mut *self.midi_connected.borrow_mut())
+        }
         fn trash(&mut self, paths: &[PathBuf]) -> Result<(), String> {
             // The tests' projects are temporary: gone is as good as the Trash.
             paths.iter().try_for_each(std::fs::remove_file).map_err(|e| e.to_string())
@@ -3848,6 +3880,188 @@ mod tests {
         app.midi.learning = Some(control);
         input.borrow_mut().push(cc_message(number, value));
         app.poll_midi();
+        app.now += 1.0;
+        app.poll_midi();
+    }
+
+    fn cc_source(number: u8) -> midi::Source {
+        midi::Source { port: "BCF2000".into(), channel: 1, kind: midi::MidiKind::Cc, number }
+    }
+
+    #[test]
+    fn learning_a_knob_waits_and_guesses_an_encoder() {
+        let (mut app, input, _, _) = midi_app();
+        let control = midi::Control::Trim { track: 1 };
+        app.tracks[1].channel.trim_db = 0.0;
+        app.midi.learning = Some(control);
+        app.now = 10.0;
+        for _ in 0..3 {
+            input.borrow_mut().push(cc_message(40, 1));
+        }
+        input.borrow_mut().push(midi::MidiMessage { port: "BCF2000".into(), bytes: vec![0xB0, 41, 99] });
+        app.poll_midi();
+        assert!(app.midi.waiting(), "still listening");
+        assert_eq!(app.tracks[1].channel.trim_db, 0.0, "nothing moves while learning");
+        assert!(app.midi.bound(control).is_none());
+        app.now = 10.5;
+        app.poll_midi();
+        assert!(!app.midi.waiting());
+        let binding = app.midi.bound(control).unwrap_or_else(|| panic!("bound"));
+        assert_eq!((binding.source.number, binding.mode), (40, midi::MidiMode::Relative));
+        assert!(app.midi.binding_of(&cc_source(41)).is_none(), "the other CC was ignored");
+        assert!(app.preferences.midi_console.iter().any(|b| b.control == control), "stored");
+        // Esc while waiting cancels.
+        app.midi.learning = Some(midi::Control::Aux { track: 0 });
+        input.borrow_mut().push(cc_message(42, 5));
+        app.poll_midi();
+        assert!(app.cancel_midi_learn());
+        app.now = 11.5;
+        app.poll_midi();
+        assert!(app.midi.bound(midi::Control::Aux { track: 0 }).is_none());
+    }
+
+    #[test]
+    fn forgetting_during_the_wait_binds_nothing() {
+        let (mut app, input, _, _) = midi_app();
+        let control = midi::Control::Trim { track: 1 };
+        app.midi.learning = Some(control);
+        app.now = 10.0;
+        input.borrow_mut().push(cc_message(40, 1));
+        app.poll_midi();
+        assert!(app.midi.waiting());
+        app.midi.forget(control);
+        assert!(!app.midi.waiting());
+        app.now = 11.0;
+        app.poll_midi();
+        assert!(app.midi.bound(control).is_none());
+        assert!(app.midi.bindings.is_empty());
+    }
+
+    #[test]
+    fn learning_another_control_replaces_the_wait() {
+        let (mut app, input, _, _) = midi_app();
+        let first = midi::Control::Trim { track: 1 };
+        let second = midi::Control::Aux { track: 0 };
+        app.midi.learning = Some(first);
+        app.now = 10.0;
+        input.borrow_mut().push(cc_message(40, 1));
+        app.poll_midi();
+        assert!(app.midi.waiting());
+        app.start_midi_learn(second);
+        assert!(!app.midi.waiting());
+        input.borrow_mut().push(cc_message(41, 20));
+        app.poll_midi();
+        app.now = 11.0;
+        app.poll_midi();
+        assert!(app.midi.bound(first).is_none());
+        assert_eq!(app.midi.bound(second).map(|b| b.source.number), Some(41));
+    }
+
+    #[test]
+    fn knob_type_is_stored() {
+        let (mut app, input, _, _) = midi_app();
+        let control = midi::Control::Phones;
+        learn_cc(&mut app, &input, control, 50, 20);
+        app.set_knob_type(control, midi::MidiMode::Relative64);
+        assert_eq!(app.preferences.midi_console.iter().find(|b| b.control == control).map(|b| b.mode), Some(midi::MidiMode::Relative64));
+    }
+
+    #[test]
+    fn every_knob_reads_and_writes_its_field() {
+        let (mut app, ..) = midi_app();
+        let knobs = [
+            midi::Control::Trim { track: 0 },
+            midi::Control::EqGain { track: 1, band: midi::EqBand::High },
+            midi::Control::EqFreq { track: 1, band: midi::EqBand::Low },
+            midi::Control::Aux { track: 2 },
+            midi::Control::Eff { track: 3 },
+            midi::Control::MonitorGain { track: 4 },
+            midi::Control::MonitorPan { track: 5 },
+            midi::Control::Odd,
+            midi::Control::Even,
+            midi::Control::AuxMaster,
+            midi::Control::EffMaster,
+            midi::Control::Phones,
+            midi::Control::RtnGain { rtn: 1 },
+            midi::Control::RtnPan { rtn: 0 },
+            midi::Control::PlateDecay,
+            midi::Control::PlatePredelay,
+            midi::Control::PlateTone,
+            midi::Control::EchoTime,
+            midi::Control::EchoFeedback,
+            midi::Control::EchoTone,
+        ];
+        for control in knobs {
+            let knob = app.knob_of(control).unwrap_or_else(|| panic!("{control:?} is a knob"));
+            let top = knob.from_cc(127);
+            app.set_knob_value(control, top);
+            assert_eq!(app.knob_value(control), top, "{control:?}");
+            app.set_knob_value(control, knob.from_cc(0));
+            assert_eq!(app.knob_value(control), knob.from_cc(0), "{control:?}");
+        }
+        assert!(app.knob_of(midi::Control::Mono).is_none(), "a key");
+        assert!(app.knob_of(midi::Control::RtnGain { rtn: 2 }).is_none(), "no third return");
+        assert!(app.knob_of(midi::Control::Aux { track: TRACKS }).is_none(), "no ninth track");
+        // The real fields, so a mix-up between two neighbours fails.
+        app.set_knob_value(midi::Control::EqGain { track: 1, band: midi::EqBand::High }, 7.0);
+        assert_eq!(app.tracks[1].channel.eq.high.gain_db, 7.0);
+        assert_ne!(app.tracks[1].channel.eq.low.gain_db, 7.0);
+        app.set_knob_value(midi::Control::EqFreq { track: 2, band: midi::EqBand::Mid }, 1234.0);
+        assert_eq!(app.tracks[2].channel.eq.mid.freq_hz, 1234.0);
+        app.set_knob_value(midi::Control::RtnPan { rtn: 1 }, 0.5);
+        assert_eq!(app.mixer.effects.rtn[1].pan, 0.5);
+        app.set_knob_value(midi::Control::RtnGain { rtn: 0 }, -12.0);
+        assert_eq!(app.mixer.effects.rtn[0].gain_db, -12.0);
+        app.set_knob_value(midi::Control::Aux { track: 3 }, -9.0);
+        assert_eq!((app.tracks[3].channel.aux_db, app.tracks[3].channel.eff_db), (-9.0, app.tracks[3].channel.eff_db));
+        app.set_knob_value(midi::Control::Eff { track: 3 }, -4.0);
+        assert_eq!((app.tracks[3].channel.aux_db, app.tracks[3].channel.eff_db), (-9.0, -4.0));
+        app.set_knob_value(midi::Control::PlateDecay, 3.0);
+        assert_eq!(app.mixer.effects.plate.decay_s, 3.0);
+        app.set_knob_value(midi::Control::EchoFeedback, 0.4);
+        assert_eq!(app.mixer.effects.echo.feedback, 0.4);
+        // TRIM follows the source: MIC goes to +40 dB.
+        app.tracks[0].channel.source = ChannelSource::Mic;
+        assert_eq!(app.knob_of(midi::Control::Trim { track: 0 }).map(|k| k.max), Some(40.0));
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn an_endless_encoder_steps_without_pickup_and_gets_no_feedback() {
+        let (mut app, input, output, _) = midi_app();
+        let control = midi::Control::Aux { track: 0 };
+        learn_cc(&mut app, &input, control, 30, 0);
+        app.midi.set_mode(control, midi::MidiMode::Relative);
+        app.tracks[0].channel.aux_db = -20.0;
+        output.borrow_mut().clear();
+        input.borrow_mut().push(cc_message(30, 1));
+        app.poll_midi();
+        let up = app.tracks[0].channel.aux_db;
+        assert!(up > -20.0, "one step up, no pickup wait: {up}");
+        input.borrow_mut().push(cc_message(30, 127));
+        input.borrow_mut().push(cc_message(30, 127));
+        app.poll_midi();
+        assert!(app.tracks[0].channel.aux_db < up, "two steps down");
+        app.midi_feedback();
+        assert!(output.borrow().is_empty(), "nothing sent back to a relative knob");
+    }
+
+    #[test]
+    fn an_absolute_knob_has_pickup_and_feedback() {
+        let (mut app, input, output, _) = midi_app();
+        let control = midi::Control::EqGain { track: 2, band: midi::EqBand::Mid };
+        learn_cc(&mut app, &input, control, 31, 0);
+        input.borrow_mut().push(cc_message(31, 10));
+        app.poll_midi();
+        assert_eq!(app.tracks[2].channel.eq.mid.gain_db, 0.0, "far from the screen: pickup waits");
+        input.borrow_mut().push(cc_message(31, 64));
+        input.borrow_mut().push(cc_message(31, 127));
+        app.poll_midi();
+        assert_eq!(app.tracks[2].channel.eq.mid.gain_db, 15.0);
+        output.borrow_mut().clear();
+        app.tracks[2].channel.eq.mid.gain_db = 0.0;
+        app.midi_feedback();
+        assert_eq!(output.borrow().last().map(|(_, b)| b.clone()), Some(vec![0xB0, 31, 64]), "the screen's 0 dB sent back");
     }
 
     #[test]
@@ -3874,14 +4088,14 @@ mod tests {
     #[test]
     fn a_cc_moves_a_bound_fader_after_pickup() {
         let (mut app, input, _, _) = midi_app();
-        learn_cc(&mut app, &input, midi::Control::Fader(2), 83, 0);
-        assert!(app.midi.bound(midi::Control::Fader(2)).is_some());
+        learn_cc(&mut app, &input, midi::Control::Fader { track: 2 }, 83, 0);
+        assert!(app.midi.bound(midi::Control::Fader { track: 2 }).is_some());
         assert_eq!(app.preferences.midi.len(), 1, "kept in the settings");
         assert_eq!(app.tracks[2].fader_db, 0.0, "learning moves nothing");
         input.borrow_mut().push(cc_message(83, 10));
         app.poll_midi();
         assert_eq!(app.tracks[2].fader_db, 0.0, "far from 0 dB: pickup waits");
-        let zero = midi::to_cc(midi::Control::Fader(2), 0.0).round() as u8;
+        let zero = midi_targets::Knob::FADER.to_cc(0.0).round() as u8;
         input.borrow_mut().extend([cc_message(83, zero), cc_message(83, 127)]);
         app.poll_midi();
         assert_eq!(app.tracks[2].fader_db, MAX_DB, "picked up, then it follows");
@@ -3891,13 +4105,13 @@ mod tests {
     #[test]
     fn a_press_toggles_mute_and_a_release_does_not() {
         let (mut app, input, _, _) = midi_app();
-        learn_cc(&mut app, &input, midi::Control::Mute(0), 16, 127);
+        learn_cc(&mut app, &input, midi::Control::Mute { track: 0 }, 16, 127);
         assert!(!app.tracks[0].mute, "learning presses nothing");
         input.borrow_mut().extend([cc_message(16, 0), cc_message(16, 127), cc_message(16, 0)]);
         app.poll_midi();
         assert!(app.tracks[0].mute);
         // A note: on toggles, off does not.
-        app.midi.learning = Some(midi::Control::Solo(1));
+        app.midi.learning = Some(midi::Control::Solo { track: 1 });
         input.borrow_mut().push(midi::MidiMessage { port: "BCF2000".into(), bytes: vec![0x90, 40, 100] });
         app.poll_midi();
         input.borrow_mut().extend([
@@ -3911,7 +4125,7 @@ mod tests {
     #[test]
     fn a_key_that_toggles_itself_switches_mute_off_with_one_press() {
         let (mut app, input, _, _) = midi_app();
-        learn_cc(&mut app, &input, midi::Control::Mute(3), 20, 127);
+        learn_cc(&mut app, &input, midi::Control::Mute { track: 3 }, 20, 127);
         app.now = 10.0;
         input.borrow_mut().push(cc_message(20, 127));
         app.poll_midi();
@@ -3947,12 +4161,31 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_of_a_key_just_learnt_does_nothing() {
+        let (mut app, input, _, engines) = midi_app();
+        app.load_paths(Vec::new());
+        app.midi.learning = Some(midi::Control::Play);
+        input.borrow_mut().push(cc_message(20, 127));
+        app.poll_midi();
+        app.now += 0.1;
+        input.borrow_mut().push(cc_message(20, 0));
+        app.poll_midi();
+        render_latest(&engines);
+        assert_ne!(app.engine.as_ref().map(EngineHandle::motion), Some(Motion::Playing), "the release is not a press");
+        app.now += 1.0;
+        input.borrow_mut().push(cc_message(20, 127));
+        app.poll_midi();
+        render_latest(&engines);
+        assert_eq!(app.engine.as_ref().map(EngineHandle::motion), Some(Motion::Playing));
+    }
+
+    #[test]
     fn a_cc_on_a_linked_pair_moves_both() {
         let (mut app, input, _, _) = midi_app();
         app.set_link(0, true);
         app.sync_links();
-        let zero = midi::to_cc(midi::Control::Fader(0), 0.0).round() as u8;
-        learn_cc(&mut app, &input, midi::Control::Fader(0), 1, zero);
+        let zero = midi_targets::Knob::FADER.to_cc(0.0).round() as u8;
+        learn_cc(&mut app, &input, midi::Control::Fader { track: 0 }, 1, zero);
         input.borrow_mut().extend([cc_message(1, zero), cc_message(1, zero - 30)]);
         app.poll_midi();
         app.sync_links();
@@ -3963,11 +4196,11 @@ mod tests {
     #[test]
     fn feedback_follows_the_screen_but_does_not_echo() {
         let (mut app, input, output, _) = midi_app();
-        learn_cc(&mut app, &input, midi::Control::Fader(0), 7, 0);
-        learn_cc(&mut app, &input, midi::Control::Mute(0), 8, 127);
+        learn_cc(&mut app, &input, midi::Control::Fader { track: 0 }, 7, 0);
+        learn_cc(&mut app, &input, midi::Control::Mute { track: 0 }, 8, 127);
         app.midi_feedback();
         let first: Vec<_> = output.borrow_mut().drain(..).collect();
-        let zero = midi::to_cc(midi::Control::Fader(0), 0.0).round() as u8;
+        let zero = midi_targets::Knob::FADER.to_cc(0.0).round() as u8;
         assert!(first.contains(&("BCF2000".into(), vec![0xB0, 7, zero])), "{first:?}");
         assert!(first.contains(&("BCF2000".into(), vec![0xB0, 8, 0])), "MUTE off is 0");
         app.midi_feedback();
@@ -3981,7 +4214,7 @@ mod tests {
         assert_eq!(moved.len(), 2, "{moved:?}");
         assert!(moved.contains(&("BCF2000".into(), vec![0xB0, 8, 127])), "MUTE on is 127");
         // The controller moves it (after pickup): not sent back.
-        let at = midi::to_cc(midi::Control::Fader(0), -10.0).round() as u8;
+        let at = midi_targets::Knob::FADER.to_cc(-10.0).round() as u8;
         input.borrow_mut().extend([cc_message(7, at), cc_message(7, at + 5)]);
         app.poll_midi();
         app.midi_feedback();
@@ -3990,6 +4223,177 @@ mod tests {
         app.new_project();
         app.midi_feedback();
         assert_eq!(output.borrow().len(), 2);
+    }
+
+    #[test]
+    fn feedback_is_sent_again_when_an_output_gets_connected() {
+        let ctx = egui::Context::default();
+        let platform = FakePlatform::new(None);
+        let (input, output, connected) = (platform.midi_in.clone(), platform.midi_out.clone(), platform.midi_connected.clone());
+        let mut app = DawApp::new(&ctx, Box::new(platform));
+        learn_cc(&mut app, &input, midi::Control::Pan { track: 0 }, 1, 0);
+        learn_cc(&mut app, &input, midi::Control::Pan { track: 1 }, 2, 0);
+        app.midi_feedback();
+        assert_eq!(output.borrow().len(), 2);
+        output.borrow_mut().clear();
+        // An output of another name: nothing to send again.
+        connected.borrow_mut().push("Other".into());
+        app.midi_feedback();
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+        // The BCF's output came (back): both pans go out again, once.
+        connected.borrow_mut().push("BCF2000".into());
+        app.midi_feedback();
+        assert_eq!(output.borrow().len(), 2, "{:?}", output.borrow());
+        output.borrow_mut().clear();
+        app.midi_feedback();
+        assert!(output.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_encoder_that_starts_at_the_fed_back_value_moves_the_pan_at_once() {
+        let (mut app, input, output, _) = midi_app();
+        learn_cc(&mut app, &input, midi::Control::Pan { track: 0 }, 1, 0);
+        app.tracks[0].pan = 0.5;
+        app.midi_feedback();
+        let fed = output.borrow().last().map(|(_, b)| b[2]).unwrap_or_else(|| panic!("fed back"));
+        assert!(fed > 64, "the screen is right of centre: {fed}");
+        // The BCF's encoder now stands at `fed` and goes one detent at a time.
+        input.borrow_mut().push(cc_message(1, fed + 1));
+        app.poll_midi();
+        let moved = app.tracks[0].pan;
+        assert!((moved - 0.5).abs() > 1e-4 && (moved - 0.5).abs() < 0.1, "moved by one step: {moved}");
+        for step in 2..=6 {
+            input.borrow_mut().push(cc_message(1, fed + step));
+        }
+        app.poll_midi();
+        assert!(app.tracks[0].pan > moved, "keeps following");
+    }
+
+    #[test]
+    fn every_key_toggles_as_with_the_mouse() {
+        let (mut app, ..) = midi_app();
+        app.set_routing(Routing::Classic);
+        let keys = [
+            midi::Control::Pre { track: 0 },
+            midi::Control::MonitorMute { track: 1 },
+            midi::Control::Assign { track: 2, bus: 3 },
+            midi::Control::Lr { track: 3 },
+            midi::Control::Direct { track: 4 },
+            midi::Control::Auto { track: 5 },
+            midi::Control::MonPgm,
+            midi::Control::Mono,
+            midi::Control::Link { pair: 1 },
+            midi::Control::Punch,
+            midi::Control::Vari,
+            midi::Control::Insert,
+            midi::Control::Repeat,
+            midi::Control::Click,
+            midi::Control::Mute { track: 6 },
+            midi::Control::Solo { track: 7 },
+        ];
+        for control in keys {
+            let before = app.key_state(control).unwrap_or_else(|| panic!("{control:?} has a state"));
+            app.toggle_key(control);
+            assert_eq!(app.key_state(control), Some(!before), "{control:?}");
+        }
+        assert_eq!(app.key_state(midi::Control::Play), None, "a one-shot key");
+        // AUTO switches RMX to LINE, as with the mouse.
+        app.tracks[0].channel.source = ChannelSource::Rmx;
+        app.tracks[0].channel.auto = false;
+        app.toggle_key(midi::Control::Auto { track: 0 });
+        assert_eq!(app.tracks[0].channel.source, ChannelSource::Line);
+    }
+
+    #[test]
+    fn solo_does_not_make_the_project_dirty() {
+        let (mut app, ..) = midi_app();
+        app.dirty = false;
+        app.toggle_key(midi::Control::Solo { track: 3 });
+        assert!(app.tracks[3].solo);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn keys_of_the_other_routing_do_nothing() {
+        let (mut app, input, _, _) = midi_app();
+        app.set_routing(Routing::Simple);
+        let control = midi::Control::Assign { track: 0, bus: 0 };
+        app.midi.learning = Some(control);
+        input.borrow_mut().push(cc_message(60, 127));
+        app.poll_midi();
+        input.borrow_mut().push(cc_message(60, 127));
+        app.poll_midi();
+        assert!(!app.tracks[0].channel.assign[0], "ASSIGN is not there in the simple routing");
+        assert!(app.key_enabled(midi::Control::MeterPost));
+        assert!(!app.key_enabled(midi::Control::MonPgm));
+        assert!(!app.knob_enabled(midi::Control::Odd));
+        // In the compact console the sends keep working.
+        app.compact = true;
+        assert!(app.knob_enabled(midi::Control::Aux { track: 0 }));
+        // In the 388 routing the PRE and POST meter keys are not there.
+        app.set_routing(Routing::Classic);
+        assert!(!app.key_enabled(midi::Control::MeterPost));
+        assert!(app.knob_enabled(midi::Control::Odd));
+    }
+
+    #[test]
+    fn a_synced_echo_has_no_time_knob() {
+        let (mut app, ..) = midi_app();
+        app.mixer.effects.echo.sync = EchoSyncEntry::Off;
+        assert!(app.knob_enabled(midi::Control::EchoTime));
+        app.mixer.effects.echo.sync = EchoSyncEntry::Quarter;
+        assert!(!app.knob_enabled(midi::Control::EchoTime));
+    }
+
+    #[test]
+    fn a_key_sends_its_lamp_back() {
+        let (mut app, input, output, _) = midi_app();
+        let control = midi::Control::Mono;
+        app.midi.learning = Some(control);
+        input.borrow_mut().push(cc_message(61, 127));
+        app.poll_midi();
+        app.midi_feedback();
+        output.borrow_mut().clear();
+        app.toggle_key(control);
+        app.midi_feedback();
+        assert_eq!(output.borrow().last().map(|(_, b)| b.clone()), Some(vec![0xB0, 61, 127]));
+    }
+
+    #[test]
+    fn midi_follows_link_vari_and_trim_rules() {
+        let (mut app, ..) = midi_app();
+        // LINK: an EQ knob on track 1 moves track 2 once the links are synced.
+        app.set_link(0, true);
+        // The first sync after set_link only takes its snapshot.
+        app.sync_links();
+        app.set_knob_value(midi::Control::EqGain { track: 0, band: midi::EqBand::Low }, 6.0);
+        app.sync_links();
+        assert_eq!(app.tracks[1].channel.eq.low.gain_db, 6.0);
+        // TRIM on RMX: -10 to +20 dB.
+        app.tracks[2].channel.source = ChannelSource::Rmx;
+        let trim = app.knob_of(midi::Control::Trim { track: 2 }).unwrap_or_else(|| panic!("a knob"));
+        assert_eq!((trim.min, trim.max), (-10.0, 20.0));
+    }
+
+    #[test]
+    fn vari_waits_for_the_end_of_a_take_and_a_missing_file_refuses_rec_function() {
+        let (mut app, _, _, engines) = midi_app();
+        assert!(app.key_enabled(midi::Control::Vari));
+        app.toggle_key(midi::Control::Arm { track: 0 });
+        assert!(app.tracks[0].armed);
+        app.engine_send(Command::Record);
+        render_latest(&engines);
+        assert!(!app.key_enabled(midi::Control::Vari), "the speed is fixed while recording");
+        app.vari = true;
+        assert!(!app.knob_enabled(midi::Control::Pitch));
+        app.engine_send(Command::Stop);
+        render_latest(&engines);
+        assert!(app.key_enabled(midi::Control::Vari), "free again after the take");
+        // A track whose audio is missing refuses REC FUNCTION, from MIDI too.
+        let source = app.sources.add(std::path::PathBuf::from("weg.wav"), sources::SourceState::Missing);
+        app.tracks[1].unresolved = Some(Unresolved { source, name: "weg".into() });
+        app.toggle_key(midi::Control::Arm { track: 1 });
+        assert!(!app.tracks[1].armed);
     }
 
     /// Let the engine that feeds the current output process one block.

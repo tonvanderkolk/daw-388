@@ -243,8 +243,8 @@ impl DawApp {
                 self.send_channel(index);
                 self.mark_dirty();
             }
-            self.midi_target(&volume, crate::midi::Control::Fader(index));
-            self.midi_target(&turned, crate::midi::Control::Pan(index));
+            self.midi_target(&volume, crate::midi::Control::Fader { track: index });
+            self.midi_target(&turned, crate::midi::Control::Pan { track: index });
         }
     }
 
@@ -262,6 +262,11 @@ impl DawApp {
                 ("S", track.solo, palette::LED_GREEN, "SOLO: hear only the soloed tracks"),
                 ("R", recording || (track.armed && blink), palette::LED, "REC FUNCTION: track ready to record"),
             ];
+            let controls = [
+                crate::midi::Control::Mute { track: index },
+                crate::midi::Control::Solo { track: index },
+                crate::midi::Control::Arm { track: index },
+            ];
             let mut clicked = None;
             let mut responses = Vec::new();
             for (i, (label, lit, colour, tip)) in keys.into_iter().enumerate() {
@@ -271,26 +276,15 @@ impl DawApp {
                 if key.clicked() {
                     clicked = Some(i);
                 }
-                if i < 2 {
-                    responses.push((key, if i == 0 { crate::midi::Control::Mute(index) } else { crate::midi::Control::Solo(index) }));
-                }
+                responses.push((key, controls[i]));
             }
-            for (key, control) in responses.drain(..) {
+            for (key, control) in responses {
                 self.midi_target(&key, control);
             }
             match clicked {
-                Some(0) => {
-                    self.tracks[index].mute = !self.tracks[index].mute;
-                    self.send_channel(index);
-                    self.mark_dirty();
-                }
-                Some(1) => {
-                    let on = !self.tracks[index].solo;
-                    self.tracks[index].solo = on;
-                    self.link_touched = Some(index);
-                    self.engine_send(Command::SetSolo(index, on));
-                }
-                Some(_) => self.toggle_arm(index),
+                Some(0) => self.toggle_key(crate::midi::Control::Mute { track: index }),
+                Some(1) => self.toggle_key(crate::midi::Control::Solo { track: index }),
+                Some(_) => self.toggle_key(crate::midi::Control::Arm { track: index }),
                 None => {}
             }
         }
@@ -315,9 +309,11 @@ impl DawApp {
                 painter.circle_stroke(rect.center() + vec2(dx, 0.0), 4.5, Stroke::new(1.5, colour));
             }
             let (a, b) = (2 * pair + 1, 2 * pair + 2);
-            if response.on_hover_text(format!("LINK: tracks {a} and {b} as a stereo pair")).clicked() {
+            let response = response.on_hover_text(format!("LINK: tracks {a} and {b} as a stereo pair"));
+            if response.clicked() {
                 self.set_link(pair, !on);
             }
+            self.midi_target(&response, crate::midi::Control::Link { pair });
         }
     }
 

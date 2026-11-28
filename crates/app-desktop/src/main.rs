@@ -68,6 +68,10 @@ impl Platform for Desktop {
         self.midi.send(port, bytes);
     }
 
+    fn midi_outputs_connected(&mut self) -> Vec<String> {
+        self.midi.take_connected()
+    }
+
     fn output_devices(&mut self) -> Vec<DeviceInfo> {
         self.host.output_devices().map(|ds| ds.filter_map(|d| audio::describe(&d, true)).collect()).unwrap_or_default()
     }

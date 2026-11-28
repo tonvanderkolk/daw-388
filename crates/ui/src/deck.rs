@@ -139,6 +139,11 @@ impl DawApp {
         self.engine_send(Command::SetDeck { machine, rec, clean });
     }
 
+    /// Whether a live mix is being taken now: MIX REC is on and the tape runs.
+    pub(crate) fn mix_taking(&self) -> bool {
+        self.mix_rec && self.engine.as_ref().is_some_and(|e| e.motion() == daw388_engine::Motion::Playing)
+    }
+
     /// MIX REC on or off. Mixes go into the project folder, so it needs one.
     pub(crate) fn set_mix_rec(&mut self, on: bool) {
         if on && self.project_dir.is_none() {
@@ -462,7 +467,7 @@ impl DawApp {
         use crate::skin::keys::{self, KeyCap, KeyColour, Symbol};
         use egui::{Align2, FontId, RichText, Sense, vec2};
         let width = ui.available_width();
-        let taking = self.mix_rec && self.engine.as_ref().is_some_and(|e| e.motion() == daw388_engine::Motion::Playing);
+        let taking = self.mix_taking();
         let moving = taking || self.playing_mix.is_some();
         if moving {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
@@ -479,6 +484,7 @@ impl DawApp {
 
         let mut machine = machine_of(self.deck.machine);
         let (mut rec, mut clean) = (false, false);
+        let mut targets = Vec::new();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.vertical(|ui| {
@@ -500,30 +506,32 @@ impl DawApp {
                     });
                 });
             });
-            rec = KeyCap::new("MIX REC", keys::SMALL)
+            let key = KeyCap::new("MIX REC", keys::SMALL)
                 .colour(KeyColour::Red)
                 .lamp(taking || self.mix_rec, if taking { palette::LED } else { palette::LED.gamma_multiply(0.5) })
                 .show(ui)
-                .on_hover_text("Record the STEREO MASTER onto the mixdown deck while the tape plays; you hear the deck meanwhile")
-                .clicked();
+                .on_hover_text("Record the STEREO MASTER onto the mixdown deck while the tape plays; you hear the deck meanwhile");
+            rec = key.clicked();
+            targets.push((key, crate::midi::Control::MixRec));
             ui.add_enabled_ui(!taking, |ui| {
-                clean = KeyCap::new("CLEAN", keys::SMALL)
-                    .lamp(self.deck.keep_clean, palette::LED_GREEN)
-                    .show(ui)
-                    .on_hover_text(
-                        "Keep a clean copy next to each mix (twice the space), so it can be printed through another machine later",
-                    )
-                    .clicked();
+                let key = KeyCap::new("CLEAN", keys::SMALL).lamp(self.deck.keep_clean, palette::LED_GREEN).show(ui).on_hover_text(
+                    "Keep a clean copy next to each mix (twice the space), so it can be printed through another machine later",
+                );
+                clean = key.clicked();
+                targets.push((key, crate::midi::Control::Clean));
             });
         });
         if machine != machine_of(self.deck.machine) {
             self.set_deck_machine(machine);
         }
+        for (response, control) in targets {
+            self.midi_target(&response, control);
+        }
         if rec {
-            self.set_mix_rec(!self.mix_rec);
+            self.toggle_key(crate::midi::Control::MixRec);
         }
         if clean {
-            self.set_keep_clean(!self.deck.keep_clean);
+            self.toggle_key(crate::midi::Control::Clean);
         }
         ui.add_space(8.0);
         let line = ui.cursor().top();

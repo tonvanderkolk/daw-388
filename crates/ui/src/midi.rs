@@ -2,9 +2,8 @@
 //! track, the STEREO MASTER and PLAY, STOP, REC and RTZ. Pickup keeps a fader from jumping, and
 //! feedback sends every change back, so motor faders and lamps follow the screen.
 
-use crate::{DawApp, PITCH_PERCENT, TRACKS, fader_db, fader_position, palette};
-use daw388_engine::Command;
-pub use daw388_project::preferences::{MidiBinding as Binding, MidiControl as Control, MidiKind, MidiSource as Source};
+use crate::{DawApp, TRACKS, palette};
+pub use daw388_project::preferences::{EqBand, MidiBinding as Binding, MidiControl as Control, MidiKind, MidiMode, MidiSource as Source};
 use std::collections::{HashMap, HashSet};
 
 /// A CC of 0 this soon after a press is that key's release (a momentary key); later, it is a
@@ -34,19 +33,37 @@ pub fn parse(message: &MidiMessage) -> Option<(Source, u8)> {
     Some((Source { port: message.port.clone(), channel, kind, number }, value))
 }
 
-/// What a control is called in the menus and in Settings.
-pub fn label(control: Control) -> String {
-    match control {
-        Control::Fader(t) => format!("Fader {}", t + 1),
-        Control::Pan(t) => format!("PAN {}", t + 1),
-        Control::Mute(t) => format!("MUTE {}", t + 1),
-        Control::Solo(t) => format!("SOLO {}", t + 1),
-        Control::Master => "STEREO MASTER".into(),
-        Control::Pitch => "PITCH".into(),
-        Control::Play => "PLAY".into(),
-        Control::Stop => "STOP".into(),
-        Control::Rec => "REC".into(),
-        Control::Rtz => "RTZ".into(),
+pub use crate::midi_targets::label;
+
+/// Whether a stored binding points at a MIDI source and a control that exist.
+fn valid_binding(binding: &Binding) -> bool {
+    use Control as C;
+    let source = &binding.source;
+    if source.number > 127 || !(1..=16).contains(&source.channel) {
+        return false;
+    }
+    match binding.control {
+        C::Fader { track }
+        | C::Pan { track }
+        | C::Mute { track }
+        | C::Solo { track }
+        | C::Trim { track }
+        | C::EqGain { track, .. }
+        | C::EqFreq { track, .. }
+        | C::Aux { track }
+        | C::Eff { track }
+        | C::MonitorGain { track }
+        | C::MonitorPan { track }
+        | C::Pre { track }
+        | C::Arm { track }
+        | C::MonitorMute { track }
+        | C::Lr { track }
+        | C::Direct { track }
+        | C::Auto { track } => track < TRACKS,
+        C::Assign { track, bus } => track < TRACKS && bus < 4,
+        C::Link { pair } => pair < 4,
+        C::RtnGain { rtn } | C::RtnPan { rtn } => rtn < 2,
+        _ => true,
     }
 }
 
@@ -59,32 +76,17 @@ pub fn describe(source: &Source) -> String {
     format!("{}, ch {}, {kind} {}", source.port, source.channel, source.number)
 }
 
-/// Whether a control moves continuously (a fader or a knob) rather than being pressed.
-fn continuous(control: Control) -> bool {
-    matches!(control, Control::Fader(_) | Control::Pan(_) | Control::Master | Control::Pitch)
-}
-
-/// A continuous control's value on the 0 to 127 scale of a CC: a fader by its position (so 0 dB
-/// sits where it sits on screen), PAN with the middle at 63.5.
-pub fn to_cc(control: Control, value: f32) -> f32 {
-    match control {
-        Control::Pan(_) => (value.clamp(-1.0, 1.0) * 63.5 + 63.5).clamp(0.0, 127.0),
-        Control::Pitch => (value.clamp(-PITCH_PERCENT, PITCH_PERCENT) / PITCH_PERCENT * 63.5 + 63.5).clamp(0.0, 127.0),
-        _ => fader_position(value) * 127.0,
-    }
-}
-
-/// The value a CC sets: the inverse of [`to_cc`], with 64 exactly in the middle for PAN.
-pub fn from_cc(control: Control, cc: u8) -> f32 {
-    match control {
-        Control::Pan(_) => match cc {
-            64 => 0.0,
-            0 => -1.0,
-            127 => 1.0,
-            _ => ((f32::from(cc) - 63.5) / 63.5).clamp(-1.0, 1.0),
+/// The steps an endless encoder's CC means (0 in absolute mode).
+pub fn relative_steps(mode: MidiMode, value: u8) -> i32 {
+    let v = i32::from(value.min(127));
+    match mode {
+        MidiMode::Absolute => 0,
+        MidiMode::Relative => match v {
+            1..=63 => v,
+            65..=127 => v - 128,
+            _ => 0,
         },
-        Control::Pitch => from_cc(Control::Pan(0), cc) * PITCH_PERCENT,
-        _ => fader_db(f32::from(cc) / 127.0),
+        MidiMode::Relative64 => v - 64,
     }
 }
 
@@ -118,11 +120,70 @@ impl Pickup {
     }
 }
 
+/// How long learning a knob listens before it binds, in seconds.
+const LEARN_WAIT: f64 = 0.4;
+
+/// A knob being learnt: its first CC came, the rest of that source's CCs are gathered.
+#[derive(Debug, Clone)]
+struct Waiting {
+    control: Control,
+    source: Source,
+    since: f64,
+    values: Vec<u8>,
+}
+
+/// The widest spread (highest minus lowest) of the step values an encoder sends while learning.
+const ENCODER_SPAN: u8 = 4;
+
+/// The spread of `values`, 0 when there are none.
+fn span(values: &[u8]) -> u8 {
+    match (values.iter().min(), values.iter().max()) {
+        (Some(low), Some(high)) => high - low,
+        _ => 0,
+    }
+}
+
+/// The knob type from the CC values that came while learning, checked in this order:
+/// 1. a value twice in a row, all in 1 to 15 or 113 to 127, and the values on each of those two
+///    sides within 4 of each other: two's complement;
+/// 2. a value twice in a row, all in 49 to 79 and within 4 of each other: around 64;
+/// 3. else a position.
+///
+/// An encoder sends (nearly) the same step again and again, so its values stay close together.
+/// A position knob that is turned walks through neighbouring values, so its spread grows, even
+/// when it jitters and sends a value twice. A knob pressed against its end stop (127 127 127)
+/// still looks like an encoder: fix that with Knob Type.
+pub fn guess_mode(values: &[u8]) -> MidiMode {
+    let repeats = values.windows(2).any(|w| w[0] == w[1]);
+    if !repeats {
+        return MidiMode::Absolute;
+    }
+    if values.iter().all(|v| (1..=15).contains(v) || (113..=127).contains(v)) {
+        let (up, down): (Vec<u8>, Vec<u8>) = values.iter().partition(|v| **v <= 15);
+        if span(&up) <= ENCODER_SPAN && span(&down) <= ENCODER_SPAN {
+            return MidiMode::Relative;
+        }
+    } else if values.iter().all(|v| (49..=79).contains(v)) && span(values) <= ENCODER_SPAN {
+        return MidiMode::Relative64;
+    }
+    MidiMode::Absolute
+}
+
+/// ", relative" after a binding of an endless encoder (Settings and the status line).
+pub fn mode_note(mode: MidiMode) -> &'static str {
+    match mode {
+        MidiMode::Absolute => "",
+        MidiMode::Relative => ", relative",
+        MidiMode::Relative64 => ", relative (64)",
+    }
+}
+
 /// The bindings, what is being learnt, pickup and what feedback sent last.
 #[derive(Debug, Default)]
 pub struct Midi {
     pub bindings: Vec<Binding>,
     pub learning: Option<Control>,
+    waiting: Option<Waiting>,
     pickups: HashMap<Control, Pickup>,
     /// What feedback last sent per control, on the CC scale; missing: not sent yet.
     sent: HashMap<Control, u8>,
@@ -168,7 +229,19 @@ impl Midi {
 }
 
 impl Midi {
+    /// The bindings from `settings.json`, without the ones that cannot be right (a number or
+    /// channel out of range, or a track, bus, pair or return that does not exist).
     pub fn new(bindings: Vec<Binding>) -> Self {
+        let bindings = bindings
+            .into_iter()
+            .filter(|b| {
+                let ok = valid_binding(b);
+                if !ok {
+                    log::warn!("MIDI binding dropped: out of range ({:?})", b);
+                }
+                ok
+            })
+            .collect();
         Self { bindings, ..Self::default() }
     }
 
@@ -179,21 +252,44 @@ impl Midi {
         if source.kind == MidiKind::Note && value == 0 {
             return None;
         }
-        self.bindings.retain(|b| &b.source != source && b.control != control);
-        self.bindings.push(Binding { control, source: source.clone() });
+        self.bind(control, source.clone(), MidiMode::Absolute);
         self.learning = None;
-        self.pickups.remove(&control);
-        self.sent.remove(&control);
         Some(control)
     }
 
+    /// Whether learning a knob is listening for more CCs.
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// The control being learnt, also while waiting.
+    pub fn learning_control(&self) -> Option<Control> {
+        self.learning.or(self.waiting.as_ref().map(|w| w.control))
+    }
+
+    /// Bind `control` to `source`; the same source bound to something else moves here.
+    fn bind(&mut self, control: Control, source: Source, mode: MidiMode) {
+        self.bindings.retain(|b| b.source != source && b.control != control);
+        self.bindings.push(Binding { control, source, mode });
+        self.pickups.remove(&control);
+        self.sent.remove(&control);
+    }
+
     pub fn forget(&mut self, control: Control) {
+        if self.waiting.as_ref().is_some_and(|w| w.control == control) {
+            self.waiting = None;
+        }
+        if self.learning == Some(control) {
+            self.learning = None;
+        }
         self.bindings.retain(|b| b.control != control);
         self.pickups.remove(&control);
         self.sent.remove(&control);
     }
 
     pub fn forget_all(&mut self) {
+        self.waiting = None;
+        self.learning = None;
         self.bindings.clear();
         self.pickups.clear();
         self.sent.clear();
@@ -203,39 +299,39 @@ impl Midi {
         self.bindings.iter().find(|b| b.control == control)
     }
 
-    pub fn control_of(&self, source: &Source) -> Option<Control> {
-        self.bindings.iter().find(|b| &b.source == source).map(|b| b.control)
+    pub fn binding_of(&self, source: &Source) -> Option<&Binding> {
+        self.bindings.iter().find(|b| &b.source == source)
+    }
+
+    /// Knob Type: how this control's CC is read. Pickup and feedback start afresh.
+    pub fn set_mode(&mut self, control: Control, mode: MidiMode) {
+        if let Some(binding) = self.bindings.iter_mut().find(|b| b.control == control) {
+            binding.mode = mode;
+        }
+        self.pickups.remove(&control);
+        self.sent.remove(&control);
     }
 
     /// Send everything again on the next frame (a project opened: motor faders follow).
     pub fn resend(&mut self) {
         self.sent.clear();
     }
+
+    /// The outputs with these names got connected: what was sent to them did not arrive, so
+    /// send their controls again. Pickup stays as it is: the controller will stand at the screen.
+    pub fn outputs_connected(&mut self, ports: &[String]) {
+        let bindings = &self.bindings;
+        self.sent.retain(|control, _| !bindings.iter().any(|b| b.control == *control && ports.contains(&b.source.port)));
+    }
 }
 
 impl DawApp {
-    /// A continuous control's value now.
-    fn control_value(&self, control: Control) -> f32 {
-        match control {
-            Control::Fader(t) => self.tracks[t].fader_db,
-            Control::Pan(t) => self.tracks[t].pan,
-            Control::Master => self.master_db,
-            Control::Pitch => self.pitch_percent,
-            Control::Mute(t) => f32::from(u8::from(self.tracks[t].mute)) * 127.0,
-            Control::Solo(t) => f32::from(u8::from(self.tracks[t].solo)) * 127.0,
-            _ => 0.0,
-        }
-    }
-
     /// What feedback sends for a control, or `None` for a transport key.
     fn feedback_value(&self, control: Control) -> Option<u8> {
-        match control {
-            Control::Fader(_) | Control::Pan(_) | Control::Master | Control::Pitch => {
-                Some(to_cc(control, self.control_value(control)).round().clamp(0.0, 127.0) as u8)
-            }
-            Control::Mute(_) | Control::Solo(_) => Some(self.control_value(control) as u8),
-            _ => None,
+        if let Some(knob) = self.knob_of(control) {
+            return Some(knob.to_cc(self.knob_value(control)).round().clamp(0.0, 127.0) as u8);
         }
+        self.key_state(control).map(|on| if on { 127 } else { 0 })
     }
 
     /// Take the MIDI that came in, before the views: learn, or move what it is bound to.
@@ -244,14 +340,41 @@ impl DawApp {
         let mut learnt = false;
         for message in messages {
             let Some((source, value)) = parse(&message) else { continue };
-            if let Some(control) = self.midi.learn(&source, value) {
-                self.status = format!("MIDI: {} ← {}", label(control), describe(&source));
-                learnt = true;
+            if let Some(waiting) = &mut self.midi.waiting {
+                // Only the source being learnt counts; nothing moves meanwhile.
+                if waiting.source == source {
+                    waiting.values.push(value);
+                }
                 continue;
             }
-            if let Some(control) = self.midi.control_of(&source) {
-                self.apply_midi(control, &source, value);
+            if let Some(control) = self.midi.learning {
+                if source.kind == MidiKind::Cc && self.knob_of(control).is_some() {
+                    self.midi.learning = None;
+                    self.midi.waiting = Some(Waiting { control, source, since: self.now, values: vec![value] });
+                    self.status = "Keep turning...".to_string();
+                    continue;
+                }
+                if let Some(control) = self.midi.learn(&source, value) {
+                    if source.kind == MidiKind::Cc {
+                        // Record the press, so letting go of this key is read as a release.
+                        self.midi.press(&source, value, self.now);
+                    }
+                    self.status = format!("MIDI: {} ← {}", label(control), describe(&source));
+                    learnt = true;
+                }
+                continue;
             }
+            if let Some((control, mode)) = self.midi.binding_of(&source).map(|b| (b.control, b.mode)) {
+                self.apply_midi(control, mode, &source, value);
+            }
+        }
+        if self.midi.waiting.as_ref().is_some_and(|w| self.now - w.since >= LEARN_WAIT)
+            && let Some(waiting) = self.midi.waiting.take()
+        {
+            let mode = guess_mode(&waiting.values);
+            self.status = format!("MIDI: {} ← {}{}", label(waiting.control), describe(&waiting.source), mode_note(mode));
+            self.midi.bind(waiting.control, waiting.source, mode);
+            learnt = true;
         }
         if learnt {
             self.store_midi();
@@ -259,85 +382,60 @@ impl DawApp {
     }
 
     fn store_midi(&mut self) {
-        self.preferences.midi = self.midi.bindings.clone();
+        self.preferences.set_midi_bindings(self.midi.bindings.clone());
         self.store_preferences();
     }
 
-    fn apply_midi(&mut self, control: Control, source: &Source, value: u8) {
-        if control == Control::Pitch {
-            // As the knob: only in VARI, and the speed is fixed while recording.
-            let recording = self.engine.as_ref().is_some_and(|e| e.rec_mode() != daw388_engine::RecMode::Off);
-            if !self.vari || recording {
+    fn apply_midi(&mut self, control: Control, mode: MidiMode, source: &Source, value: u8) {
+        if let Some(knob) = self.knob_of(control) {
+            if !self.knob_enabled(control) {
                 return;
             }
-        }
-        if continuous(control) {
-            let screen = to_cc(control, self.control_value(control));
-            if !self.midi.pickups.entry(control).or_default().admit(value, screen) {
-                return;
+            if mode == MidiMode::Absolute {
+                let screen = knob.to_cc(self.knob_value(control));
+                if !self.midi.pickups.entry(control).or_default().admit(value, screen) {
+                    return;
+                }
+                self.set_knob_value(control, knob.from_cc(value));
+                // It came from the controller: do not send it back.
+                self.midi.sent.insert(control, value);
+            } else {
+                let steps = relative_steps(mode, value);
+                if steps != 0 {
+                    let new = knob.step(self.knob_value(control), steps);
+                    self.set_knob_value(control, new);
+                }
             }
-            let new = from_cc(control, value);
-            match control {
-                Control::Fader(t) if t < TRACKS => {
-                    self.tracks[t].fader_db = new;
-                    self.send_channel(t);
-                }
-                Control::Pan(t) if t < TRACKS => {
-                    self.tracks[t].pan = new;
-                    self.send_channel(t);
-                }
-                Control::Master => {
-                    self.master_db = new;
-                    self.engine_send(Command::SetMaster(crate::db_to_gain(new)));
-                }
-                Control::Pitch => {
-                    self.pitch_percent = new;
-                    self.send_pitch();
-                }
-                _ => return,
-            }
-            // It came from the controller: do not send it back.
-            self.midi.sent.insert(control, value);
-            self.mark_dirty();
             return;
         }
         let press = self.midi.press(source, value, self.now);
-        if press == Press::Ignore {
+        if press == Press::Ignore || !self.key_enabled(control) {
             return;
         }
         let off = press == Press::Off;
-        match control {
-            Control::Mute(t) if t < TRACKS => {
-                if off && !self.tracks[t].mute {
-                    return;
+        match self.key_state(control) {
+            // A key that toggles on the controller: its "off" only switches off.
+            Some(on) => {
+                if !(off && !on) {
+                    self.toggle_key(control);
                 }
-                self.tracks[t].mute = !self.tracks[t].mute;
-                self.send_channel(t);
-                self.mark_dirty();
             }
-            Control::Solo(t) if t < TRACKS => {
-                if off && !self.tracks[t].solo {
-                    return;
-                }
-                let solo = !self.tracks[t].solo;
-                self.tracks[t].solo = solo;
-                self.engine_send(Command::SetSolo(t, solo));
-                self.link_touched = Some(t);
-                self.mark_dirty();
-            }
-            Control::Play => self.play(),
-            Control::Stop => self.stop(),
-            Control::Rec => self.record(),
-            Control::Rtz => self.rtz(),
-            _ => {}
+            None => self.transport_key(control),
         }
     }
 
     /// Once a frame after the views: send every bound control that changed, so motor faders and
     /// lamps follow. A change that did not come from the controller makes pickup wait again.
     pub(crate) fn midi_feedback(&mut self) {
+        let connected = self.platform.midi_outputs_connected();
+        if !connected.is_empty() {
+            self.midi.outputs_connected(&connected);
+        }
         let bindings = self.midi.bindings.clone();
         for binding in bindings {
+            if !binding.mode.is_absolute() {
+                continue;
+            }
             let Some(value) = self.feedback_value(binding.control) else { continue };
             if self.midi.sent.get(&binding.control) == Some(&value) {
                 continue;
@@ -357,53 +455,96 @@ impl DawApp {
         }
     }
 
-    /// The MIDI menu on a control (right-click), its blink while learning and its dot when bound.
     pub(crate) fn midi_target(&mut self, response: &egui::Response, control: Control) {
-        let bound = self.midi.bound(control).map(|b| describe(&b.source));
-        let mut learn = false;
-        let mut forget = false;
+        self.midi_targets(response, &[control]);
+    }
+
+    /// MIDI Learn on a control: replaces any learning or waiting for another one.
+    pub(crate) fn start_midi_learn(&mut self, control: Control) {
+        self.midi.waiting = None;
+        self.midi.learning = Some(control);
+        self.status = format!("{}: move a control on your MIDI controller (Esc cancels)", label(control));
+    }
+
+    /// Knob Type in the menu of a bound knob.
+    pub(crate) fn set_knob_type(&mut self, control: Control, mode: MidiMode) {
+        self.midi.set_mode(control, mode);
+        self.store_midi();
+    }
+
+    /// The MIDI menu of a knob or key (right-click): per control MIDI Learn, and when bound its
+    /// source, Forget MIDI and for a knob Knob Type. Blinks while learning, a dot when bound.
+    /// The EQ knob passes two controls: its gain and its frequency.
+    pub(crate) fn midi_targets(&mut self, response: &egui::Response, controls: &[Control]) {
+        let rows: Vec<MenuRow> =
+            controls.iter().map(|&c| (c, self.midi.bound(c).map(|b| (describe(&b.source), b.mode)), self.knob_of(c).is_some())).collect();
+        let mut learn = None;
+        let mut forget = None;
+        let mut kind = None;
         response.context_menu(|ui| {
-            ui.label(egui::RichText::new(label(control)).strong());
-            if ui.button("MIDI Learn").clicked() {
-                learn = true;
-                ui.close();
-            }
-            if let Some(source) = &bound {
-                ui.label(egui::RichText::new(source).small());
-                if ui.button("Forget MIDI").clicked() {
-                    forget = true;
+            for (control, bound, knob) in &rows {
+                ui.label(egui::RichText::new(label(*control)).strong());
+                let text = if rows.len() > 1 { format!("MIDI Learn {}", learn_word(*control)) } else { "MIDI Learn".into() };
+                if ui.button(text).clicked() {
+                    learn = Some(*control);
                     ui.close();
+                }
+                if let Some((source, mode)) = bound {
+                    ui.label(egui::RichText::new(format!("{source}{}", mode_note(*mode))).small());
+                    if *knob {
+                        ui.menu_button("Knob Type", |ui| {
+                            for (m, name) in [
+                                (MidiMode::Absolute, "Absolute"),
+                                (MidiMode::Relative, "Relative"),
+                                (MidiMode::Relative64, "Relative (64)"),
+                            ] {
+                                if ui.radio(*mode == m, name).clicked() {
+                                    kind = Some((*control, m));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if ui.button("Forget MIDI").clicked() {
+                        forget = Some(*control);
+                        ui.close();
+                    }
                 }
             }
         });
         let painter = response.ctx.layer_painter(response.layer_id);
-        if self.midi.learning == Some(control) {
+        if rows.iter().any(|(c, ..)| self.midi.learning_control() == Some(*c)) {
             if (self.now * 3.0).fract() < 0.6 {
                 painter.rect_stroke(response.rect.expand(2.0), 3.0, egui::Stroke::new(1.5, palette::LED), egui::StrokeKind::Outside);
             }
             response.ctx.request_repaint();
         }
-        if bound.is_some() {
+        if rows.iter().any(|(_, bound, _)| bound.is_some()) {
             painter.circle_filled(response.rect.right_top() + egui::vec2(1.0, -1.0), 2.0, palette::LED_GREEN);
         }
-        if learn {
-            self.midi.learning = Some(control);
-            self.status = format!("{}: move a control on your MIDI controller (Esc cancels)", label(control));
+        if let Some(control) = learn {
+            self.start_midi_learn(control);
         }
-        if forget {
+        if let Some(control) = forget {
             self.midi.forget(control);
             self.store_midi();
             self.status = format!("{}: MIDI forgotten", label(control));
+        }
+        if let Some((control, mode)) = kind {
+            self.set_knob_type(control, mode);
         }
     }
 
     /// Esc while learning.
     pub(crate) fn cancel_midi_learn(&mut self) -> bool {
-        if self.midi.learning.take().is_some() {
+        // Both are taken, so neither call is skipped.
+        let learning = self.midi.learning.take().is_some();
+        let waiting = self.midi.waiting.take().is_some();
+        let was = learning || waiting;
+        if was {
             self.status = "MIDI Learn cancelled".into();
-            return true;
         }
-        false
+        was
     }
 
     /// Settings, MIDI: the inputs found and the bindings.
@@ -416,12 +557,12 @@ impl DawApp {
         } else {
             note(ui, &format!("Inputs: {}", inputs.join(", ")));
         }
-        note(ui, "Right-click (Ctrl-click) a fader, PAN, MUTE, SOLO, the STEREO MASTER, PITCH or a transport key and choose MIDI Learn.");
+        note(ui, "Right-click (Ctrl-click) any knob or key on the console and choose MIDI Learn.");
         let mut forget = None;
         let mut all = false;
         for binding in &self.midi.bindings {
             ui.horizontal(|ui| {
-                let text = format!("{} ← {}", label(binding.control), describe(&binding.source));
+                let text = format!("{} ← {}{}", label(binding.control), describe(&binding.source), mode_note(binding.mode));
                 ui.label(egui::RichText::new(text).size(11.5).color(paper::INK));
                 if plain_button(ui, "Forget").clicked() {
                     forget = Some(binding.control);
@@ -439,6 +580,18 @@ impl DawApp {
             self.midi.forget_all();
             self.store_midi();
         }
+    }
+}
+
+/// One control in a MIDI menu: the control, its source text and knob type when bound, and whether it is a knob.
+type MenuRow = (Control, Option<(String, MidiMode)>, bool);
+
+/// The word after "MIDI Learn" when one knob has more than one control.
+fn learn_word(control: Control) -> &'static str {
+    match control {
+        Control::EqGain { .. } => "Gain",
+        Control::EqFreq { .. } => "Frequency",
+        _ => "",
     }
 }
 
@@ -468,7 +621,7 @@ mod tests {
 
     #[test]
     fn labels_and_descriptions() {
-        assert_eq!(label(Control::Fader(2)), "Fader 3");
+        assert_eq!(label(Control::Fader { track: 2 }), "Fader 3");
         assert_eq!(label(Control::Master), "STEREO MASTER");
         assert_eq!(describe(&cc(83)), "BCF2000, ch 1, CC 83");
         let note = Source { port: "MK-225C".into(), channel: 10, kind: MidiKind::Note, number: 36 };
@@ -476,17 +629,13 @@ mod tests {
     }
 
     #[test]
-    fn values_follow_the_fader_curve_and_pan_has_its_middle() {
-        let fader = Control::Fader(0);
-        assert_eq!(from_cc(fader, 127), fader_db(1.0));
-        assert_eq!(from_cc(fader, 0), fader_db(0.0));
-        let zero = to_cc(fader, 0.0);
-        assert!((from_cc(fader, zero.round() as u8)).abs() < 1.0, "0 dB comes back within a step");
-        let pan = Control::Pan(0);
-        assert_eq!((from_cc(pan, 0), from_cc(pan, 64), from_cc(pan, 127)), (-1.0, 0.0, 1.0));
-        assert!((to_cc(pan, 0.0) - 63.5).abs() < 1e-6);
-        let pitch = Control::Pitch;
-        assert_eq!((from_cc(pitch, 0), from_cc(pitch, 64), from_cc(pitch, 127)), (-PITCH_PERCENT, 0.0, PITCH_PERCENT));
+    fn relative_values_are_steps() {
+        assert_eq!((relative_steps(MidiMode::Relative, 1), relative_steps(MidiMode::Relative, 3)), (1, 3));
+        assert_eq!((relative_steps(MidiMode::Relative, 127), relative_steps(MidiMode::Relative, 125)), (-1, -3));
+        assert_eq!((relative_steps(MidiMode::Relative, 0), relative_steps(MidiMode::Relative, 64)), (0, 0));
+        assert_eq!((relative_steps(MidiMode::Relative64, 65), relative_steps(MidiMode::Relative64, 63)), (1, -1));
+        assert_eq!(relative_steps(MidiMode::Relative64, 64), 0);
+        assert_eq!(relative_steps(MidiMode::Absolute, 10), 0);
     }
 
     #[test]
@@ -518,17 +667,51 @@ mod tests {
     }
 
     #[test]
+    fn bindings_out_of_range_are_dropped_and_labels_do_not_overflow() {
+        let bind = |control, source: Source| Binding { control, source, mode: MidiMode::Absolute };
+        let good = bind(Control::Fader { track: 0 }, cc(1));
+        let midi = Midi::new(vec![
+            good.clone(),
+            bind(Control::Fader { track: TRACKS }, cc(2)),
+            bind(Control::Assign { track: 0, bus: 4 }, cc(3)),
+            bind(Control::Link { pair: 4 }, cc(4)),
+            bind(Control::RtnGain { rtn: 2 }, cc(5)),
+            bind(Control::Mute { track: 0 }, Source { number: 128, ..cc(6) }),
+            bind(Control::Solo { track: 0 }, Source { channel: 17, ..cc(7) }),
+            bind(Control::Solo { track: 1 }, Source { channel: 0, ..cc(8) }),
+            bind(Control::Rtz, cc(9)),
+        ]);
+        let kept: Vec<_> = midi.bindings.iter().map(|b| b.source.number).collect();
+        assert_eq!(kept, vec![1, 9]);
+        let _ = label(Control::Assign { track: usize::MAX, bus: usize::MAX });
+        let _ = label(Control::Link { pair: usize::MAX });
+        let _ = label(Control::RtnPan { rtn: usize::MAX });
+    }
+
+    #[test]
+    fn forgetting_also_stops_learning() {
+        let mut midi = Midi { learning: Some(Control::Play), ..Midi::default() };
+        midi.forget(Control::Stop);
+        assert_eq!(midi.learning, Some(Control::Play), "another control");
+        midi.forget(Control::Play);
+        assert!(midi.learning.is_none());
+        midi.learning = Some(Control::Play);
+        midi.forget_all();
+        assert!(midi.learning.is_none());
+    }
+
+    #[test]
     fn learning_binds_moves_and_forgets() {
         let mut midi = Midi::default();
         assert_eq!(midi.learn(&cc(7), 50), None, "not learning");
-        midi.learning = Some(Control::Fader(0));
-        assert_eq!(midi.learn(&cc(7), 50), Some(Control::Fader(0)));
-        assert_eq!(midi.control_of(&cc(7)), Some(Control::Fader(0)));
+        midi.learning = Some(Control::Fader { track: 0 });
+        assert_eq!(midi.learn(&cc(7), 50), Some(Control::Fader { track: 0 }));
+        assert_eq!(midi.binding_of(&cc(7)).map(|b| b.control), Some(Control::Fader { track: 0 }));
         assert!(midi.learning.is_none());
-        midi.learning = Some(Control::Fader(1));
+        midi.learning = Some(Control::Fader { track: 1 });
         midi.learn(&cc(7), 50);
-        assert_eq!(midi.control_of(&cc(7)), Some(Control::Fader(1)), "one source, one control");
-        assert!(midi.bound(Control::Fader(0)).is_none());
+        assert_eq!(midi.binding_of(&cc(7)).map(|b| b.control), Some(Control::Fader { track: 1 }), "one source, one control");
+        assert!(midi.bound(Control::Fader { track: 0 }).is_none());
         midi.learning = Some(Control::Play);
         let note = Source { kind: MidiKind::Note, number: 36, ..cc(0) };
         assert_eq!(midi.learn(&note, 0), None, "a note-off does not learn");
@@ -536,5 +719,40 @@ mod tests {
         midi.forget(Control::Play);
         assert!(midi.bound(Control::Play).is_none());
         assert_eq!(midi.bindings.len(), 1);
+    }
+
+    #[test]
+    fn the_knob_type_is_guessed_from_repeats() {
+        use MidiMode::*;
+        for (values, mode) in [
+            (&[1, 1, 2, 1][..], Relative),
+            (&[127, 127, 126], Relative),
+            (&[1, 1, 1, 2], Relative),
+            (&[1, 1, 3, 5, 5], Relative),
+            (&[1, 1, 127, 127], Relative),
+            (&[127, 127, 127], Relative),
+            (&[1, 1, 5, 5, 9], Absolute),
+            (&[1, 1, 127, 120, 120], Absolute),
+            (&[65, 65, 66], Relative64),
+            (&[63, 63], Relative64),
+            (&[63, 63, 62], Relative64),
+            (&[65, 67, 68, 68], Relative64),
+            (&[65, 67, 70, 70], Absolute),
+            // Captured from a BCF2000 knob (absolute, with jitter and repeats).
+            (
+                &[
+                    0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x7E, 0x7F, 0x7F, 0x7F, 0x7E, 0x7D, 0x7F, 0x7F, 0x7D, 0x7F, 0x7F, 0x7F,
+                    0x7F, 0x7E, 0x7D, 0x7B, 0x7C, 0x7B, 0x7A, 0x79, 0x79, 0x78, 0x79, 0x78,
+                ],
+                Absolute,
+            ),
+            (&[0x56, 0x56, 0x57, 0x56, 0x56, 0x56, 0x57, 0x59, 0x59, 0x58, 0x58, 0x58, 0x5B, 0x5D, 0x5E], Absolute),
+            (&[0, 3, 7, 12], Absolute),
+            (&[60, 62, 64], Absolute),
+            (&[1], Absolute),
+            (&[], Absolute),
+        ] {
+            assert_eq!(guess_mode(values), mode, "{values:?}");
+        }
     }
 }

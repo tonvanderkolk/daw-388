@@ -1,7 +1,7 @@
 # PROJECT - DAW 388
 
-Versie: 0.39.0
-Laatst bijgewerkt: 19-11-2026
+Versie: 0.40.0
+Laatst bijgewerkt: 26-11-2026
 
 ## Doel
 
@@ -175,6 +175,7 @@ Er zijn twee routes: wat er op band komt (kanaal, bus, spoor) en wat je hoort (M
 
 ## MIDI
 
+- Alle knoppen en toetsen van de console zijn te koppelen. `crates/ui/src/midi_targets.rs` beschrijft wat te koppelen is: per `Control` het label, bij een knop het bereik en de schaal, bij een toets met twee standen de stand die muis en MIDI op dezelfde manier omzetten (`toggle_key`); `midi.rs` doet het leren, de pickup en de menu's. Eindeloze knoppen hebben een `MidiMode` (Absolute, Relative, Relative64), geraden bij het leren en in te stellen via Knob Type. De nieuwe koppelingen staan in `Preferences.midi_console` in `settings.json`; de koppelingen van 0.37.0 blijven in `midi`, zodat 0.39.0 ze nog leest.
 - MIDI learn (`crates/ui/src/midi.rs`): de kanaalfaders, PAN, MUTE en SOLO per spoor, de STEREO MASTER, PITCH (alleen in VARI en niet tijdens een opname, met 64 als normale snelheid) en PLAY, STOP, REC en RTZ zijn te koppelen (`MidiControl`). Rechtsklik, MIDI Learn: het eerste CC-bericht of de eerste ingedrukte noot wordt de koppeling (`MidiBinding`: poort, kanaal, CC of noot, nummer). Eén bron stuurt één element: opnieuw leren verhuist hem. Klok, pitch bend en SysEx tellen niet mee. Esc breekt het leren af. Een gekoppeld element heeft een groen stipje en in het menu Forget MIDI; Settings, MIDI toont de ingangen en de koppelingen. De koppelingen staan in `settings.json` (`Preferences.midi`), niet in het project.
 - Waarden: een fader en de STEREO MASTER via hun stand op de fader (`fader_position`), zodat 0 dB op dezelfde plek ligt; PAN met 64 als midden. Pickup per koppeling: niets tot de controller binnen 2 stappen van de stand op het scherm komt of hem passeert. Een toets: een noot boven 0 of een CC boven 63 is indrukken; MUTE en SOLO wisselen. Een CC van 0 binnen 0,35 s na het indrukken is loslaten, en die toets geldt daarna als gewone toets; komt de 0 later, dan is het een toets die zichzelf omzet (BCF2000) en betekent hij uit.
 - Terugmelding (`midi_feedback`, elk frame na `sync_links`): elk gekoppeld element dat veranderde gaat als CC (of noot) naar de uitgang met dezelfde naam, zodat motorfaders en lampjes meedoen; MUTE en SOLO als 127 of 0. Wat van de controller zelf kwam, gaat niet terug. Een verandering op het scherm laat de pickup weer wachten. Na het openen van een project of New gaat alles opnieuw.

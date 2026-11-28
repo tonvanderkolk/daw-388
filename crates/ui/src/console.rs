@@ -129,9 +129,9 @@ impl DawApp {
     pub(crate) fn channel_strip(&mut self, ui: &mut Ui, index: usize) {
         let mut load = false;
         let mut clear = false;
-        let mut arm = false;
         let mut changed = false;
-        let mut solo = false;
+        // The keys clicked: `toggle_key` does what a click and MIDI both do.
+        let mut toggles: Vec<crate::midi::Control> = Vec::new();
         let mut link_key: Option<bool> = None;
         let linked = self.mixer.links[link::pair_of(index)];
         let recording = self.engine.as_ref().is_some_and(|e| e.is_recording(index));
@@ -147,7 +147,7 @@ impl DawApp {
         let mut renaming = self.editor.renaming.take();
         let mut renamed: Option<String> = None;
         // The controls MIDI can be bound to, given their menu once `track` is free again.
-        let mut targets: Vec<(egui::Response, crate::midi::Control)> = Vec::new();
+        let mut targets: Vec<(egui::Response, Vec<crate::midi::Control>)> = Vec::new();
         let origin = self.tape_origin();
         let track = &mut self.tracks[index];
         let has_content = !track.regions.is_empty() || track.unresolved.is_some();
@@ -173,9 +173,11 @@ impl DawApp {
                     KeyCap::new("LINK", keys::NARROW).lamp(linked, palette::LED_GREEN).show(ui)
                 });
                 let first = index - index % 2 + 1;
-                if link_button.on_hover_text(format!("LINK: tracks {first} and {} as a stereo pair", first + 1)).clicked() {
+                let link_button = link_button.on_hover_text(format!("LINK: tracks {first} and {} as a stereo pair", first + 1));
+                if link_button.clicked() {
                     link_key = Some(!linked);
                 }
+                targets.push((link_button, vec![crate::midi::Control::Link { pair: link::pair_of(index) }]));
                 if track.channel.source != ChannelSource::Rmx || track.channel.auto {
                     let text = |c: Option<u16>| c.map_or("no input".to_string(), |c| format!("in {c}"));
                     let mut input = track.input;
@@ -227,9 +229,10 @@ impl DawApp {
                 .on_hover_text(if track.channel.auto {
                     format!("TRIM {:+.1} dB: for the input only (double-click: 0 dB)", track.channel.trim_db)
                 } else {
-                    format!("TRIM {:+.1} dB (dubbelklik: 0 dB)", track.channel.trim_db)
+                    format!("TRIM {:+.1} dB (double-click: 0 dB)", track.channel.trim_db)
                 });
                 changed |= trim.changed() || trim.double_clicked();
+                targets.push((trim, vec![crate::midi::Control::Trim { track: index }]));
             });
             // The compact console leaves out EQ and the sends: they keep working, unseen.
             if !compact {
@@ -253,7 +256,16 @@ impl DawApp {
                             format_freq(entry.freq_hz),
                             entry.gain_db
                         );
-                        changed |= response.on_hover_text(tip).changed();
+                        let response = response.on_hover_text(tip);
+                        changed |= response.changed();
+                        let eq_band = crate::midi::EqBand::ALL[band];
+                        targets.push((
+                            response,
+                            vec![
+                                crate::midi::Control::EqGain { track: index, band: eq_band },
+                                crate::midi::Control::EqFreq { track: index, band: eq_band },
+                            ],
+                        ));
                     }
                 });
                 // The sends: AUX (PRE or POST) and EFF, in both modes.
@@ -264,10 +276,11 @@ impl DawApp {
                     let pre = place(ui, cx - 36.0, top, vec2(34.0, KEY_NARROW_H), |ui| {
                         KeyCap::new("PRE", keys::NARROW).colour(KeyColour::Green).lamp(channel.aux_pre, palette::LED_GREEN).show(ui)
                     });
-                    if pre.on_hover_text(tip).clicked() {
-                        channel.aux_pre = !channel.aux_pre;
-                        changed = true;
+                    let pre = pre.on_hover_text(tip);
+                    if pre.clicked() {
+                        toggles.push(crate::midi::Control::Pre { track: index });
                     }
+                    targets.push((pre, vec![crate::midi::Control::Pre { track: index }]));
                     let aux = place(ui, cx, top, vec2(30.0, 30.0), |ui| {
                         knob(ui, &mut channel.aux_db, MIN_DB..=MAX_DB, MIN_DB, palette::GREEN, 30.0, true)
                     })
@@ -276,12 +289,14 @@ impl DawApp {
                         format_db(channel.aux_db)
                     ));
                     changed |= aux.changed() || aux.double_clicked();
+                    targets.push((aux, vec![crate::midi::Control::Aux { track: index }]));
                     tag(ui, pos2(cx - 22.0, top + 51.0), Align2::RIGHT_CENTER, "EFF");
                     let eff = place(ui, cx, top + 36.0, vec2(30.0, 30.0), |ui| {
                         knob(ui, &mut channel.eff_db, MIN_DB..=MAX_DB, MIN_DB, palette::BLUE, 30.0, true)
                     })
                     .on_hover_text(format!("EFF {}: after the fader, to the echo (double-click: off)", format_db(channel.eff_db)));
                     changed |= eff.changed() || eff.double_clicked();
+                    targets.push((eff, vec![crate::midi::Control::Eff { track: index }]));
                 });
             }
             // ASSIGN to the PGM buses and to L-R: the keys in one column, their numbers in front.
@@ -305,14 +320,16 @@ impl DawApp {
                         } else {
                             "L-R: to the stereo bus. With a channel on L-R you hear only the L-R channels, not the MONITOR".to_string()
                         };
-                        if key.on_hover_text(tip).clicked() {
-                            if row < 4 {
-                                track.channel.assign[row] = !track.channel.assign[row];
-                            } else {
-                                track.channel.lr = !track.channel.lr;
-                            }
-                            changed = true;
+                        let control = if row < 4 {
+                            crate::midi::Control::Assign { track: index, bus: row }
+                        } else {
+                            crate::midi::Control::Lr { track: index }
+                        };
+                        let key = key.on_hover_text(tip);
+                        if key.clicked() {
+                            toggles.push(control);
                         }
+                        targets.push((key, vec![control]));
                     }
                     let tip = format!(
                         "DIRECT: track {} records this channel (after TRIM and EQ, before the fader) instead of PGM bus {}",
@@ -322,21 +339,20 @@ impl DawApp {
                     let direct = place(ui, cx + 32.0, top, vec2(46.0, KEY_NARROW_H), |ui| {
                         KeyCap::new("DIRECT", keys::NARROW).lamp(track.channel.direct, palette::LED_GREEN).show(ui)
                     });
-                    if direct.on_hover_text(tip).clicked() {
-                        track.channel.direct = !track.channel.direct;
-                        changed = true;
+                    let direct = direct.on_hover_text(tip);
+                    if direct.clicked() {
+                        toggles.push(crate::midi::Control::Direct { track: index });
                     }
+                    targets.push((direct, vec![crate::midi::Control::Direct { track: index }]));
                     let tip = "AUTO: the tape, and the input once this track is on REC (with INSERT from the punch-in point). The take gets no EQ";
                     let auto = place(ui, cx + 32.0, top + 36.0, vec2(46.0, KEY_NARROW_H), |ui| {
                         KeyCap::new("AUTO", keys::NARROW).lamp(track.channel.auto, palette::LED_GREEN).show(ui)
                     });
-                    if auto.on_hover_text(tip).clicked() {
-                        track.channel.auto = !track.channel.auto;
-                        if track.channel.auto && track.channel.source == ChannelSource::Rmx {
-                            track.channel.source = ChannelSource::Line;
-                        }
-                        changed = true;
+                    let auto = auto.on_hover_text(tip);
+                    if auto.clicked() {
+                        toggles.push(crate::midi::Control::Auto { track: index });
                     }
+                    targets.push((auto, vec![crate::midi::Control::Auto { track: index }]));
                 });
             }
             section(ui, "PAN", BAND_PAN, |ui| {
@@ -349,7 +365,7 @@ impl DawApp {
                 let pan = place(ui, cx, top, vec2(30.0, 30.0), |ui| knob(ui, &mut track.pan, -1.0..=1.0, 0.0, palette::CREAM, 30.0, true))
                     .on_hover_text(pan_tip);
                 changed |= pan.changed() || pan.double_clicked();
-                targets.push((pan, crate::midi::Control::Pan(index)));
+                targets.push((pan, vec![crate::midi::Control::Pan { track: index }]));
                 let (left, right) = if simple { ("L", "R") } else { ("ODD", "EVEN") };
                 tag(ui, pos2(cx - 18.0, top + 26.0), Align2::RIGHT_CENTER, left);
                 tag(ui, pos2(cx + 18.0, top + 26.0), Align2::LEFT_CENTER, right);
@@ -361,35 +377,34 @@ impl DawApp {
                 let rec = place(ui, cx - 34.0, top, vec2(34.0, KEY_NARROW_H), |ui| {
                     KeyCap::new("REC", keys::NARROW).colour(KeyColour::Red).lamp(lit, palette::LED).show(ui)
                 });
-                if rec.on_hover_text("REC FUNCTION: track ready to record").clicked() {
-                    arm = true;
+                let rec = rec.on_hover_text("REC FUNCTION: track ready to record");
+                if rec.clicked() {
+                    toggles.push(crate::midi::Control::Arm { track: index });
                 }
+                targets.push((rec, vec![crate::midi::Control::Arm { track: index }]));
                 let mute = place(ui, cx, top, vec2(34.0, KEY_NARROW_H), |ui| {
                     KeyCap::new("MUTE", keys::NARROW).lamp(track.mute, palette::LED_ORANGE).show(ui)
                 });
                 if mute.clicked() {
-                    track.mute = !track.mute;
-                    changed = true;
+                    toggles.push(crate::midi::Control::Mute { track: index });
                 }
-                targets.push((mute, crate::midi::Control::Mute(index)));
+                targets.push((mute, vec![crate::midi::Control::Mute { track: index }]));
                 // SOLO is a DAW habit, not a 388 control: it only changes what you hear.
                 let button = place(ui, cx + 34.0, top, vec2(34.0, KEY_NARROW_H), |ui| {
                     KeyCap::new("SOLO", keys::NARROW).lamp(track.solo, palette::LED_GREEN).show(ui)
                 });
                 let button = button.on_hover_text("SOLO: hear only the soloed tracks. Recordings and buses are not affected");
                 if button.clicked() {
-                    track.solo = !track.solo;
-                    solo = true;
-                    self.link_touched = Some(index);
+                    toggles.push(crate::midi::Control::Solo { track: index });
                 }
-                targets.push((button, crate::midi::Control::Solo(index)));
+                targets.push((button, vec![crate::midi::Control::Solo { track: index }]));
             });
             ui.add_space(FADER_GAP);
             let fader = fader(ui, &mut track.fader_db, palette::CREAM);
             if fader.changed() || fader.double_clicked() {
                 changed = true;
             }
-            targets.push((fader, crate::midi::Control::Fader(index)));
+            targets.push((fader, vec![crate::midi::Control::Fader { track: index }]));
             ui.label(RichText::new(format_db(track.fader_db)).size(11.0).color(palette::TEXT_DIM));
             // The number and the name under the fader, as on the 388.
             self.strip_numbers[index] = ui.label(bold(format!("{}", index + 1)).size(20.0).color(palette::CREAM)).rect;
@@ -437,18 +452,14 @@ impl DawApp {
             }
         });
         self.editor.renaming = renaming;
-        for (response, control) in targets {
-            self.midi_target(&response, control);
+        for (response, controls) in targets {
+            self.midi_targets(&response, &controls);
         }
         if let Some(name) = renamed {
             self.rename(index, name);
         }
-        if arm {
-            self.toggle_arm(index);
-        }
-        if solo {
-            let on = self.tracks[index].solo;
-            self.engine_send(Command::SetSolo(index, on));
+        for control in toggles {
+            self.toggle_key(control);
         }
         if changed {
             self.send_channel(index);
@@ -472,6 +483,8 @@ impl DawApp {
         let compact = self.compact;
         let mut mixer_changed = false;
         let mut monitors = Vec::new();
+        // The controls MIDI can be bound to, given their menu once the mixer is free again.
+        let mut targets: Vec<(egui::Response, crate::midi::Control)> = Vec::new();
         let quarter = 60.0 / self.metronome.bpm.clamp(20.0, 400.0) as f32;
         column(ui, 196.0, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -491,12 +504,14 @@ impl DawApp {
                         });
                         let gain = gain.on_hover_text(tip);
                         mixer_changed |= gain.changed() || gain.double_clicked();
+                        targets.push((gain, crate::midi::Control::RtnGain { rtn: index }));
                         let tip = format!("PAN RTN {} {:+.2} (double-click: centre)", index + 1, rtn.pan);
                         let pan = place(ui, cx + 21.0, y - 15.0, vec2(30.0, 30.0), |ui| {
                             knob(ui, &mut rtn.pan, -1.0..=1.0, 0.0, palette::CREAM, 30.0, true)
                         });
                         let pan = pan.on_hover_text(tip);
                         mixer_changed |= pan.changed() || pan.double_clicked();
+                        targets.push((pan, crate::midi::Control::RtnPan { rtn: index }));
                     }
                     // TO PGM: the returns onto a pair of buses, as an effect patched into the
                     // 388's PGM BUSS IN. Only the 388 routing has buses.
@@ -540,20 +555,24 @@ impl DawApp {
                             colour,
                             enabled,
                             tip: String| {
-                    let response =
-                        place(ui, x, top, vec2(30.0, 30.0), |ui| knob(ui, value, range, default, colour, 30.0, enabled)).on_hover_text(tip);
-                    response.changed() || response.double_clicked()
+                    place(ui, x, top, vec2(30.0, 30.0), |ui| knob(ui, value, range, default, colour, 30.0, enabled)).on_hover_text(tip)
                 };
                 let effects = &mut self.mixer.effects;
                 section(ui, "PLATE (AUX)", BAND_PLATE, |ui| {
                     let (cx, top) = (ui.max_rect().center().x, ui.max_rect().top());
                     let plate = &mut effects.plate;
                     let tip = format!("DECAY {:.1} s: how long the reverb lasts (double-click: 2 s)", plate.decay_s);
-                    mixer_changed |= turn(ui, cx - 48.0, top, &mut plate.decay_s, 0.5..=6.0, 2.0, palette::GREEN, true, tip);
+                    let response = turn(ui, cx - 48.0, top, &mut plate.decay_s, PLATE_DECAY_S, 2.0, palette::GREEN, true, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::PlateDecay));
                     let tip = format!("PRE-DELAY {:.0} ms: wait before the reverb starts (double-click: 20 ms)", plate.predelay_ms);
-                    mixer_changed |= turn(ui, cx, top, &mut plate.predelay_ms, 0.0..=100.0, 20.0, palette::GREEN, true, tip);
+                    let response = turn(ui, cx, top, &mut plate.predelay_ms, PLATE_PREDELAY_MS, 20.0, palette::GREEN, true, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::PlatePredelay));
                     let tip = format!("TONE {:.0}%: from dark to bright (double-click: centre)", plate.tone * 100.0);
-                    mixer_changed |= turn(ui, cx + 48.0, top, &mut plate.tone, 0.0..=1.0, 0.5, palette::GREEN, true, tip);
+                    let response = turn(ui, cx + 48.0, top, &mut plate.tone, TONE, 0.5, palette::GREEN, true, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::PlateTone));
                     for (x, name) in [(cx - 48.0, "DECAY"), (cx, "PRE"), (cx + 48.0, "TONE")] {
                         tag(ui, pos2(x, top + 38.0), Align2::CENTER_CENTER, name);
                     }
@@ -574,11 +593,17 @@ impl DawApp {
                     } else {
                         format!("TIME {:.0} ms (double-click: 300 ms)", echo.time_ms)
                     };
-                    mixer_changed |= turn(ui, cx - 48.0, top, &mut echo.time_ms, 40.0..=800.0, 300.0, palette::BLUE, !synced, tip);
+                    let response = turn(ui, cx - 48.0, top, &mut echo.time_ms, ECHO_TIME_MS, 300.0, palette::BLUE, !synced, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::EchoTime));
                     let tip = format!("FEEDBACK {:.0}%: how many repeats (double-click: 35%)", echo.feedback * 100.0);
-                    mixer_changed |= turn(ui, cx, top, &mut echo.feedback, 0.0..=0.9, 0.35, palette::BLUE, true, tip);
+                    let response = turn(ui, cx, top, &mut echo.feedback, ECHO_FEEDBACK, 0.35, palette::BLUE, true, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::EchoFeedback));
                     let tip = format!("TONE {:.0}%: how dark the repeats get (double-click: centre)", echo.tone * 100.0);
-                    mixer_changed |= turn(ui, cx + 48.0, top, &mut echo.tone, 0.0..=1.0, 0.5, palette::BLUE, true, tip);
+                    let response = turn(ui, cx + 48.0, top, &mut echo.tone, TONE, 0.5, palette::BLUE, true, tip);
+                    mixer_changed |= response.changed() || response.double_clicked();
+                    targets.push((response, crate::midi::Control::EchoTone));
                     for (x, name) in [(cx - 48.0, "TIME"), (cx, "FEEDB."), (cx + 48.0, "TONE")] {
                         tag(ui, pos2(x, top + 38.0), Align2::CENTER_CENTER, name);
                     }
@@ -605,9 +630,8 @@ impl DawApp {
             }
             if classic {
                 section(ui, "MONITOR", BAND_MONITOR, |ui| {
-                    let (rows, mon) = self.monitor_rows(ui);
+                    let rows = self.monitor_rows(ui);
                     monitors = rows;
-                    mixer_changed |= mon;
                 });
             }
             let space = fader_top(classic, compact) - return_bands(classic, compact) + FADER_GAP;
@@ -624,11 +648,15 @@ impl DawApp {
                 ui.horizontal_top(|ui| {
                     // ODD and EVEN side by side in the middle of the column, as on the 388.
                     ui.add_space((ui.available_width() - 2.0 * 74.0 - ui.spacing().item_spacing.x) / 2.0);
-                    for (label, db) in [("ODD", &mut self.mixer.odd_db), ("EVEN", &mut self.mixer.even_db)] {
+                    for (label, db, control) in [
+                        ("ODD", &mut self.mixer.odd_db, crate::midi::Control::Odd),
+                        ("EVEN", &mut self.mixer.even_db, crate::midi::Control::Even),
+                    ] {
                         // A column as wide as the fader, so the labels under it do not push EVEN away.
                         column(ui, 74.0, |ui| {
                             let response = fader(ui, db, palette::ORANGE);
                             mixer_changed |= response.changed() || response.double_clicked();
+                            targets.push((response, control));
                             ui.label(RichText::new(format_db(*db)).size(10.0).color(palette::TEXT_DIM));
                             ui.label(RichText::new(label).size(10.0).color(palette::TEXT_DIM));
                         });
@@ -638,6 +666,9 @@ impl DawApp {
                 name_tag(ui, self.name_line, "PGM MASTERS");
             }
         });
+        for (response, control) in targets {
+            self.midi_target(&response, control);
+        }
         for index in &monitors {
             self.send_monitor(*index);
         }
@@ -650,15 +681,17 @@ impl DawApp {
     }
 
     /// The MONITOR rows on fixed columns: per track GAIN, PAN, M and the TRK/PGM meter, then MON.
-    /// Returns the tracks whose monitor changed and whether MON changed.
-    fn monitor_rows(&mut self, ui: &mut Ui) -> (Vec<usize>, bool) {
+    /// Returns the tracks whose monitor GAIN or PAN changed.
+    fn monitor_rows(&mut self, ui: &mut Ui) -> Vec<usize> {
         let (cx, top) = (ui.max_rect().center().x, ui.max_rect().top());
         let mut changed = Vec::new();
-        let mut mixer_changed = false;
         let (gain_x, pan_x, m_x, bar_x) = (cx - 44.0, cx - 8.0, cx + 30.0, cx + 70.0);
         for (x, name) in [(gain_x, "GAIN"), (pan_x, "PAN"), (m_x, "M"), (bar_x, "TRK")] {
             tag(ui, pos2(x, top - 8.0), Align2::CENTER_CENTER, name);
         }
+        let mut muted = Vec::new();
+        // The controls MIDI can be bound to, given their menu once the tracks are free again.
+        let mut targets: Vec<(egui::Response, crate::midi::Control)> = Vec::new();
         for (index, track) in self.tracks.iter_mut().enumerate() {
             let y = top + 13.0 + 30.0 * index as f32;
             tag(ui, pos2(cx - 80.0, y), Align2::CENTER_CENTER, &format!("{}", index + 1));
@@ -673,11 +706,14 @@ impl DawApp {
             keys::paint_lamp(ui.painter(), pos2(m_x - 18.0, y), monitor.mute, palette::LED_ORANGE);
             let mute = place(ui, m_x, y - 7.0, keys::NARROW, |ui| KeyCap::new("", keys::NARROW).bare().show(ui));
             if mute.clicked() {
-                monitor.mute = !monitor.mute;
+                muted.push(index);
             }
-            if gain.changed() || gain.double_clicked() || pan.changed() || pan.double_clicked() || mute.clicked() {
+            if gain.changed() || gain.double_clicked() || pan.changed() || pan.double_clicked() {
                 changed.push(index);
             }
+            targets.push((gain, crate::midi::Control::MonitorGain { track: index }));
+            targets.push((pan, crate::midi::Control::MonitorPan { track: index }));
+            targets.push((mute, crate::midi::Control::MonitorMute { track: index }));
             let db = track.trk_meter_db;
             place(ui, bar_x, y - 3.0, vec2(36.0, 6.0), |ui| level_bar(ui, db));
         }
@@ -689,12 +725,21 @@ impl DawApp {
         ] {
             let on = self.mixer.mon == mon;
             let key = place(ui, x, y, vec2(40.0, KEY_SMALL_H), |ui| KeyCap::new(label, keys::SMALL).lamp(on, palette::LED_GREEN).show(ui));
-            if key.on_hover_text(tip).clicked() && !on {
-                self.mixer.mon = mon;
-                mixer_changed = true;
+            let key = key.on_hover_text(tip);
+            if key.clicked() && !on {
+                self.toggle_key(crate::midi::Control::MonPgm);
             }
+            // CUE and PGM are one target: MIDI on is PGM, off is CUE.
+            targets.push((key, crate::midi::Control::MonPgm));
         }
-        (changed, mixer_changed)
+        for (response, control) in targets {
+            self.midi_target(&response, control);
+        }
+        // `toggle_key` sends and marks what it changed itself.
+        for index in muted {
+            self.toggle_key(crate::midi::Control::MonitorMute { track: index });
+        }
+        changed
     }
 
     /// The right master column: the AUX and EFF masters, the meter keys and MONO, what the main
@@ -705,6 +750,8 @@ impl DawApp {
         let mut mixer_changed = false;
         let mut routing = None;
         let mut open_bounce = false;
+        // The controls MIDI can be bound to, given their menu once the mixer is free again.
+        let mut targets: Vec<(egui::Response, crate::midi::Control)> = Vec::new();
         column(ui, 124.0, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // SIMPLE or the 388's routing, the switch that was in the header.
@@ -735,6 +782,7 @@ impl DawApp {
                         format_db(self.mixer.aux_master_db)
                     ));
                     mixer_changed |= aux.changed() || aux.double_clicked();
+                    targets.push((aux, crate::midi::Control::AuxMaster));
                     let eff = place(ui, cx + 24.0, top, vec2(30.0, 30.0), |ui| {
                         knob(ui, &mut self.mixer.eff_master_db, MIN_DB..=MAX_DB, 0.0, palette::BLUE, 30.0, true)
                     })
@@ -743,6 +791,7 @@ impl DawApp {
                         format_db(self.mixer.eff_master_db)
                     ));
                     mixer_changed |= eff.changed() || eff.double_clicked();
+                    targets.push((eff, crate::midi::Control::EffMaster));
                     tag(ui, pos2(cx - 24.0, top + 38.0), Align2::CENTER_CENTER, "AUX");
                     tag(ui, pos2(cx + 24.0, top + 38.0), Align2::CENTER_CENTER, "EFF");
                 });
@@ -784,18 +833,21 @@ impl DawApp {
                     let key = place(ui, x, top + 35.0, vec2(48.0, KEY_SMALL_H), |ui| {
                         KeyCap::new(label, keys::SMALL).lamp(lit, palette::LED_GREEN).show(ui)
                     });
-                    if key.on_hover_text(tip).clicked() && !lit {
-                        self.meter_post = post;
-                        self.mark_dirty();
+                    let key = key.on_hover_text(tip);
+                    if key.clicked() && !lit {
+                        self.toggle_key(crate::midi::Control::MeterPost);
                     }
+                    // PRE and POST are one target: MIDI on is POST, off is PRE.
+                    targets.push((key, crate::midi::Control::MeterPost));
                 }
                 let mono = place(ui, cx, top + MONO_TOP, vec2(48.0, KEY_SMALL_H), |ui| {
                     KeyCap::new("MONO", keys::SMALL).lamp(self.mixer.mono, palette::LED_GREEN).show(ui)
                 });
-                if mono.on_hover_text("Left and right together on both sides").clicked() {
-                    self.mixer.mono = !self.mixer.mono;
-                    mixer_changed = true;
+                let mono = mono.on_hover_text("Left and right together on both sides");
+                if mono.clicked() {
+                    self.toggle_key(crate::midi::Control::Mono);
                 }
+                targets.push((mono, crate::midi::Control::Mono));
             });
             section(ui, "LISTEN", if compact { BAND_LISTEN_COMPACT } else { BAND_LISTEN }, |ui| {
                 let (cx, top) = (ui.max_rect().center().x, ui.max_rect().top());
@@ -822,6 +874,7 @@ impl DawApp {
                     format_db(self.mixer.phones_db)
                 ));
                 mixer_changed |= phones.changed() || phones.double_clicked();
+                targets.push((phones, crate::midi::Control::Phones));
             });
             if !compact {
                 section(ui, "", BAND_BOUNCE, |ui| {
@@ -849,6 +902,9 @@ impl DawApp {
             ui.label(RichText::new(format_db(self.master_db)).size(11.0).color(palette::TEXT_DIM));
             name_tag(ui, self.name_line, "STEREO MASTER");
         });
+        for (response, control) in targets {
+            self.midi_target(&response, control);
+        }
         if open_bounce {
             self.open_bounce();
         }
